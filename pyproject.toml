@@ -1,0 +1,47 @@
+# 构建系统声明：使用 setuptools 打包，方便执行 pip install -e . 后直接运行模块。
+[build-system]
+# requires 指定构建阶段需要安装的最小工具集合。
+requires = ["setuptools>=68", "wheel"]
+# build-backend 指定实际的构建后端。
+build-backend = "setuptools.build_meta"
+
+# project 区域描述项目元数据和 Python 版本约束。
+[project]
+# 项目名称用于生成安装包，不包含下划线以便兼容更多包管理工具。
+name = "deepseek-harness-lite"
+# 版本号采用语义化版本，便于后续演示迭代。
+version = "0.1.0"
+# 项目简介会显示在 pip 元数据中。
+description = "A minimal, readable DeepSeek Harness Core with a crawler agent."
+# 项目要求 Python 3.10 或更高版本。
+requires-python = ">=3.10"
+# 运行时依赖保持精简，数据库和 Web 框架按需使用。
+dependencies = [
+    # 异步 HTTP 客户端，用于模型和网页请求。
+    "aiohttp>=3.9,<4",
+    # 所有请求、响应和配置都使用 Pydantic 校验。
+    "pydantic>=2.7,<3",
+    # 从 .env 文件加载配置，避免密钥硬编码。
+    "python-dotenv>=1.0,<2",
+    # 结构化日志与彩色控制台输出。
+    "loguru>=0.7,<1",
+]
+
+# Install a short command for the interactive DSH-style terminal agent.
+[project.scripts]
+dsh = "harness_agent.entry.tui:main"
+
+# optional-dependencies 中的依赖不会影响核心离线测试。
+[project.optional-dependencies]
+# MySQL 官方驱动，只有启用 MySQL 存储时才需要。
+mysql = ["mysql-connector-python>=8.3,<10"]
+# FastAPI 接口和 ASGI 服务运行器。
+api = ["fastapi>=0.110,<1", "uvicorn[standard]>=0.29,<1"]
+# 开发测试只使用标准库 unittest，因此这里不强制安装 pytest。
+dev = ["pytest>=8,<9"]
+
+# setuptools 包发现配置：自动包含 harness_agent 目录。
+[tool.setuptools.packages.find]
+# include 明确限制打包范围，避免把 tests 和 scripts 当成运行时包。
+include = ["harness_agent*"]
+

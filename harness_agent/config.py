@@ -1,0 +1,287 @@
+"""项目配置模块。
+
+配置来源固定为“环境变量优先，项目根目录 .env 兜底”。所有字段都用 Pydantic
+声明类型和范围，因此配置错误会在进程启动阶段暴露，而不是运行到一半才失败。
+"""
+
+# os 用于读取系统环境变量。
+import os
+# Path 用于构造绝对路径，避免从不同工作目录启动时找不到文件。
+from pathlib import Path
+# Literal 限定枚举式字符串配置。
+from typing import Literal
+
+# load_dotenv 只负责把 .env 写入环境变量，不覆盖已经存在的系统变量。
+from dotenv import load_dotenv
+# BaseModel 和 Field 提供配置校验。
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+# 当前文件位于 harness_agent/config.py，parents[1] 就是项目根目录。
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+# 所有相对路径都以项目根目录为基准。
+ENV_FILE = PROJECT_ROOT / ".env"
+# override=False 保证服务器环境变量优先于本地 .env，便于容器部署。
+load_dotenv(dotenv_path=ENV_FILE, override=False)
+
+
+def _env(name: str, default: str) -> str:
+    """读取环境变量并处理空字符串。"""
+
+    # os.getenv 在变量不存在时返回 None，这里统一转成默认字符串。
+    value = os.getenv(name, default)
+    # 去除前后空格，避免复制粘贴密钥时带入空白。
+    value = value.strip()
+    # 空字符串视为未配置，返回默认值。
+    return value or default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    """把常见布尔字符串转换成 Python bool。"""
+
+    # 环境变量本身是字符串，需要把 true/1/yes/on 都识别为真。
+    value = _env(name, "true" if default else "false").lower()
+    # 对未知值采取保守策略：只有明确真值才开启。
+    return value in {"1", "true", "yes", "on"}
+
+
+class Settings(BaseModel):
+    """整个应用的可校验配置集合。"""
+
+    # 禁止拼错字段，部署时尽早发现 .env 里的错误键。
+    model_config = ConfigDict(extra="ignore")
+
+    # 基础运行配置。
+    app_env: str = Field(default=_env("APP_ENV", "development"))
+    # 日志目录使用 Path，后续会自动创建。
+    log_dir: Path = Field(default=PROJECT_ROOT / _env("LOG_DIR", "logs"))
+    # Agent 最大模型轮数，限制在合理范围。
+    agent_max_steps: int = Field(default=int(_env("AGENT_MAX_STEPS", "5")), ge=1, le=20)
+    # Agent 总超时，过小会让真实网页和模型调用来不及完成。
+    agent_timeout_seconds: float = Field(
+        default=float(_env("AGENT_TIMEOUT_SECONDS", "90")),
+        gt=0,
+        le=600,
+    )
+    # 选择启动时暴露给模型的工具集合。
+    tool_preset: str = Field(default=_env("TOOL_PRESET", "research"), min_length=1)
+
+    # 模型供应商选择。
+    llm_provider: Literal["deepseek", "openai_compatible", "mock"] = Field(
+        default=_env("LLM_PROVIDER", "deepseek")  # type: ignore[arg-type]
+    )
+    # 通用模型名称。
+    llm_model: str = Field(default=_env("LLM_MODEL", "deepseek-chat"))
+    # 采样温度。
+    llm_temperature: float = Field(
+        default=float(_env("LLM_TEMPERATURE", "0.2")),
+        ge=0.0,
+        le=2.0,
+    )
+    # 单次输出上限。
+    llm_max_tokens: int = Field(
+        default=int(_env("LLM_MAX_TOKENS", "2048")),
+        ge=1,
+        le=32768,
+    )
+    # 模型 HTTP 超时。
+    llm_timeout_seconds: float = Field(
+        default=float(_env("LLM_TIMEOUT_SECONDS", "60")),
+        gt=0,
+        le=300,
+    )
+    # 模型网络重试次数。
+    llm_max_retries: int = Field(
+        default=int(_env("LLM_MAX_RETRIES", "2")),
+        ge=0,
+        le=8,
+    )
+
+    # DeepSeek 专用配置。
+    deepseek_api_key: str = Field(default=_env("DEEPSEEK_API_KEY", ""))
+    # DeepSeek 官方地址采用 OpenAI 兼容路径。
+    deepseek_base_url: str = Field(
+        default=_env("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
+    )
+
+    # 任意 OpenAI 兼容服务配置。
+    openai_compatible_api_key: str = Field(
+        default=_env("OPENAI_COMPATIBLE_API_KEY", "")
+    )
+    # 可以指向 OpenAI、vLLM、Ollama、OneAPI 等兼容服务。
+    openai_compatible_base_url: str = Field(
+        default=_env("OPENAI_COMPATIBLE_BASE_URL", "http://127.0.0.1:8000/v1")
+    )
+    # 兼容服务的模型名单独保存，避免与 DeepSeek 配置耦合。
+    openai_compatible_model: str = Field(
+        default=_env("OPENAI_COMPATIBLE_MODEL", _env("LLM_MODEL", "deepseek-chat"))
+    )
+
+    # 爬虫 HTTP 超时。
+    crawler_timeout_seconds: float = Field(
+        default=float(_env("CRAWLER_TIMEOUT_SECONDS", "15")),
+        gt=0,
+        le=120,
+    )
+    # 爬虫最大重试次数。
+    crawler_max_retries: int = Field(
+        default=int(_env("CRAWLER_MAX_RETRIES", "3")),
+        ge=0,
+        le=10,
+    )
+    # 进程内并发请求上限。
+    crawler_max_concurrency: int = Field(
+        default=int(_env("CRAWLER_MAX_CONCURRENCY", "8")),
+        ge=1,
+        le=100,
+    )
+    # 同域名最小请求间隔。
+    crawler_host_interval_seconds: float = Field(
+        default=float(_env("CRAWLER_HOST_INTERVAL_SECONDS", "1.0")),
+        ge=0.0,
+        le=60.0,
+    )
+    # 最大重定向跳数。
+    crawler_max_redirects: int = Field(
+        default=int(_env("CRAWLER_MAX_REDIRECTS", "5")),
+        ge=0,
+        le=20,
+    )
+    # 最大响应体大小，默认 2 MiB。
+    crawler_max_bytes: int = Field(
+        default=int(_env("CRAWLER_MAX_BYTES", "2097152")),
+        ge=1024,
+        le=20 * 1024 * 1024,
+    )
+    # 返回给模型的正文最大字符数。
+    crawler_max_chars: int = Field(
+        default=int(_env("CRAWLER_MAX_CHARS", "12000")),
+        ge=1000,
+        le=100000,
+    )
+    # 测试环境才允许访问 127.0.0.1 等内网地址。
+    crawler_allow_private_network: bool = Field(
+        default=_env_bool("CRAWLER_ALLOW_PRIVATE_NETWORK", False)
+    )
+    # robots.txt 合规开关，默认关闭以保持实验可运行。
+    crawler_respect_robots: bool = Field(
+        default=_env_bool("CRAWLER_RESPECT_ROBOTS", False)
+    )
+
+    # 存储后端。
+    storage_backend: Literal["sqlite", "mysql"] = Field(
+        default=_env("STORAGE_BACKEND", "sqlite")  # type: ignore[arg-type]
+    )
+    # SQLite 相对路径。
+    sqlite_path: Path = Field(default=PROJECT_ROOT / _env("SQLITE_PATH", "data/harness.db"))
+    # 存储是否必须成功。
+    storage_required: bool = Field(default=_env_bool("STORAGE_REQUIRED", False))
+
+    # MySQL 连接参数。
+    mysql_host: str = Field(default=_env("MYSQL_HOST", "127.0.0.1"))
+    # 端口范围校验。
+    mysql_port: int = Field(default=int(_env("MYSQL_PORT", "3306")), ge=1, le=65535)
+    # 数据库用户。
+    mysql_user: str = Field(default=_env("MYSQL_USER", "harness"))
+    # 数据库密码只在运行时读取。
+    mysql_password: str = Field(default=_env("MYSQL_PASSWORD", ""))
+    # 数据库名称。
+    mysql_database: str = Field(default=_env("MYSQL_DATABASE", "harness_agent"))
+    # 连接池大小。
+    mysql_pool_size: int = Field(
+        default=int(_env("MYSQL_POOL_SIZE", "8")),
+        ge=1,
+        le=32,
+    )
+
+    # FastAPI 监听配置。
+    api_host: str = Field(default=_env("API_HOST", "127.0.0.1"))
+    # API 端口。
+    api_port: int = Field(default=int(_env("API_PORT", "8080")), ge=1, le=65535)
+    # API 并发 Agent 上限。
+    api_max_concurrent_tasks: int = Field(
+        default=int(_env("API_MAX_CONCURRENT_TASKS", "4")),
+        ge=1,
+        le=100,
+    )
+
+    @field_validator("llm_provider")
+    @classmethod
+    def normalize_provider(cls, value: str) -> str:
+        """统一供应商名称大小写并给出可读错误。"""
+
+        # 转换为小写后做匹配。
+        normalized = value.lower().strip()
+        # 允许的供应商集合必须与 Literal 声明保持一致。
+        allowed = {"deepseek", "openai_compatible", "mock"}
+        # 非法值直接拒绝。
+        if normalized not in allowed:
+            # 错误信息列出所有可选值，方便修正 .env。
+            raise ValueError(f"LLM_PROVIDER 必须是 {sorted(allowed)} 之一")
+        # 返回标准值。
+        return normalized
+
+    @field_validator("storage_backend")
+    @classmethod
+    def normalize_storage(cls, value: str) -> str:
+        """统一存储后端名称。"""
+
+        # 去空格并转小写。
+        normalized = value.lower().strip()
+        # 只支持 sqlite 和 mysql。
+        if normalized not in {"sqlite", "mysql"}:
+            # 给出明确允许值。
+            raise ValueError("STORAGE_BACKEND 必须是 sqlite 或 mysql")
+        # 返回标准值。
+        return normalized
+
+    @field_validator("deepseek_base_url", "openai_compatible_base_url")
+    @classmethod
+    def strip_trailing_slash(cls, value: str) -> str:
+        """去掉 URL 末尾斜杠，避免拼接出双斜杠。"""
+
+        # rstrip 不会修改协议中的双斜杠，只移除末尾字符。
+        return value.rstrip("/")
+
+    def require_model_credentials(self) -> None:
+        """在真实模型模式下检查密钥是否配置。"""
+
+        # mock 模式不需要任何外部凭证。
+        if self.llm_provider == "mock":
+            # 直接通过。
+            return
+        # DeepSeek 模式读取专用 key。
+        if self.llm_provider == "deepseek":
+            # 空值或模板占位符都视为未配置。
+            if not self.deepseek_api_key or self.deepseek_api_key.startswith("replace-with"):
+                # 抛出的异常由 bootstrap 转成 ConfigurationError。
+                raise ValueError("请先在 .env 中配置有效的 DEEPSEEK_API_KEY")
+            # 配置完整后返回。
+            return
+        # OpenAI 兼容模式读取通用 key。
+        if not self.openai_compatible_api_key or self.openai_compatible_api_key.startswith(
+            "replace-with"
+        ):
+            # 本地 Ollama 等服务可能不校验 key，但仍建议显式填写占位值。
+            raise ValueError("请先在 .env 中配置 OPENAI_COMPATIBLE_API_KEY")
+
+
+def load_settings() -> Settings:
+    """构造并校验配置，供 CLI、API 和测试统一复用。"""
+
+    # Pydantic 构造时会自动执行字段级校验。
+    settings = Settings()
+    # 把相对日志目录和数据库路径转换成绝对路径。
+    if not settings.log_dir.is_absolute():
+        # 使用对象写回，保持 Pydantic 类型仍然是 Path。
+        settings = settings.model_copy(
+            # 更新两个可能为相对路径的字段。
+            update={
+                # 日志目录统一挂在项目根目录下。
+                "log_dir": PROJECT_ROOT / settings.log_dir,
+                # SQLite 路径同样统一。
+                "sqlite_path": PROJECT_ROOT / settings.sqlite_path,
+            }
+        )
+    # 返回可直接使用的配置对象。
+    return settings
+

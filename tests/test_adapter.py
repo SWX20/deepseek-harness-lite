@@ -1,0 +1,111 @@
+"""模型适配器测试，覆盖非流式、SSE 流式和 429 重试。"""
+
+# unittest 标准库。
+import unittest
+
+# 适配器与配置。
+from harness_agent.adapters.openai_compatible import OpenAICompatibleAdapter
+from harness_agent.core.adapter import ModelAdapterConfig
+# 请求和消息模型。
+from harness_agent.core.schemas import ChatMessage, ModelRequest
+# 本地测试服务。
+from tests.helpers import LocalTestServer
+
+
+class AdapterTests(unittest.IsolatedAsyncioTestCase):
+    """使用本地 HTTP 服务验证 OpenAI 兼容协议。"""
+
+    async def asyncSetUp(self) -> None:
+        """启动本地服务。"""
+
+        # 创建并启动。
+        self.server = LocalTestServer()
+        # 等待监听完成。
+        await self.server.start()
+
+    async def asyncTearDown(self) -> None:
+        """关闭本地服务。"""
+
+        # 清理所有连接。
+        await self.server.stop()
+
+    def _adapter(self, model: str = "test-model", retries: int = 0) -> OpenAICompatibleAdapter:
+        """构造指向本地服务的适配器。"""
+
+        # 返回配置好的实例。
+        return OpenAICompatibleAdapter(
+            ModelAdapterConfig(
+                model=model,
+                api_key="test-key",
+                base_url=self.server.url("/v1"),
+                timeout_seconds=5,
+                max_retries=retries,
+            )
+        )
+
+    async def test_non_stream_tool_call(self) -> None:
+        """非流式响应中的 tool_calls 和参数 JSON 被正确解析。"""
+
+        # 创建适配器。
+        adapter = self._adapter()
+        # 发起请求。
+        response = await adapter.complete(
+            ModelRequest(
+                messages=[ChatMessage(role="user", content="测试")],
+            )
+        )
+        # 必须有一个工具调用。
+        self.assertEqual(len(response.tool_calls), 1)
+        # 工具名正确。
+        self.assertEqual(response.tool_calls[0].name, "echo")
+        # 参数 JSON 被解析成字典。
+        self.assertEqual(response.tool_calls[0].arguments, {"text": "hello"})
+        # token 用量正确。
+        self.assertEqual(response.usage.total_tokens, 15)
+        # 释放连接。
+        await adapter.close()
+
+    async def test_stream_aggregation(self) -> None:
+        """SSE 文本增量可以被聚合为完整响应。"""
+
+        # 创建适配器。
+        adapter = self._adapter()
+        # 聚合流。
+        response = await adapter.aggregate_stream(
+            ModelRequest(
+                messages=[ChatMessage(role="user", content="流式测试")],
+                stream=True,
+            )
+        )
+        # 文本完整。
+        self.assertEqual(response.content, "你好，这是流式回复。")
+        # usage 来自最后一条 SSE。
+        self.assertEqual(response.usage.total_tokens, 7)
+        # 结束原因正确。
+        self.assertEqual(response.finish_reason, "stop")
+        # 释放连接。
+        await adapter.close()
+
+    async def test_rate_limit_retry(self) -> None:
+        """429 会按 Retry-After 重试并最终成功。"""
+
+        # 第一次 429，第二次成功。
+        adapter = self._adapter(model="rate-limit-model", retries=1)
+        # 发起请求。
+        response = await adapter.complete(
+            ModelRequest(
+                messages=[ChatMessage(role="user", content="限流测试")],
+            )
+        )
+        # 仍然解析出工具调用。
+        self.assertEqual(response.tool_calls[0].name, "echo")
+        # 服务端记录两次调用。
+        self.assertEqual(self.server.counters["rate_limit"], 2)
+        # 释放连接。
+        await adapter.close()
+
+
+if __name__ == "__main__":
+    # 直接运行。
+    unittest.main()
+

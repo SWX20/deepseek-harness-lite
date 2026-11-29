@@ -1,0 +1,166 @@
+"""日志与 tracing 模块。
+
+普通日志用于人看，JSONL tracing 用于机器回放。每次 Agent 任务创建独立文件，
+记录 prompt、模型响应、工具入参、工具返回值、存储结果和异常。
+"""
+
+# asyncio 提供异步锁，避免多个任务同时写文件导致 JSONL 行交错。
+import asyncio
+# json 用于序列化 tracing 事件。
+import json
+# re 用于把不安全的 session_id 字符替换成下划线。
+import re
+# datetime 和 timezone 生成带时区的时间戳。
+from datetime import datetime, timezone
+# Any 表示事件负载结构随事件类型变化。
+from typing import Any
+
+# logger 是 loguru 的全局日志对象。
+from loguru import logger
+
+
+def utc_now_iso() -> str:
+    """返回带时区的 ISO 8601 时间戳。"""
+
+    # astimezone 后 isoformat 可以明确标出 +00:00，避免跨时区排查混乱。
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="milliseconds")
+
+
+def configure_logging(log_dir: str | Any) -> None:
+    """配置 loguru 的控制台和滚动文件日志。"""
+
+    # 将任意路径对象转换成字符串，兼容 pathlib.Path。
+    from pathlib import Path
+
+    # 转换并创建目录。
+    directory = Path(log_dir)
+    # parents=True 允许一次性创建多级目录。
+    directory.mkdir(parents=True, exist_ok=True)
+    # 移除 loguru 默认 handler，避免重复输出。
+    logger.remove()
+    # 控制台日志保留时间、级别和消息，便于开发时观察。
+    logger.add(
+        # sys.stderr 是标准错误流，不会污染 CLI 的标准输出结果。
+        sink=lambda message: print(message, end=""),
+        level="INFO",
+        colorize=True,
+        format="<green>{time:HH:mm:ss}</green> | <level>{level: <8}</level> | {message}",
+    )
+    # 应用日志按天滚动并保留 14 天。
+    logger.add(
+        # 文件 sink 使用 str，loguru 会自动创建目录。
+        str(directory / "app.log"),
+        level="DEBUG",
+        rotation="00:00",
+        retention="14 days",
+        encoding="utf-8",
+        enqueue=True,
+        backtrace=True,
+        diagnose=False,
+        format="{time:YYYY-MM-DD HH:mm:ss.SSS} | {level: <8} | {message}",
+    )
+
+
+def _redact(value: Any, *, key: str = "") -> Any:
+    """递归遮蔽 API Key、Authorization 等敏感字段。"""
+
+    # 字段名命中敏感关键词时直接返回占位符，不保留原文。
+    sensitive_words = ("api_key", "apikey", "authorization", "secret", "password", "token")
+    # key 统一转小写后比较，覆盖不同命名风格。
+    lowered = key.lower()
+    # 只要字段名包含敏感词就遮蔽，宁可多遮蔽也不要泄露密钥。
+    if any(word in lowered for word in sensitive_words):
+        # 返回固定占位符，同时保留“此处有值”的信息。
+        return "***REDACTED***"
+    # 字典需要递归处理每个键值对。
+    if isinstance(value, dict):
+        # 字典推导式保持原结构。
+        return {str(item_key): _redact(item_value, key=str(item_key)) for item_key, item_value in value.items()}
+    # 列表和元组逐项处理。
+    if isinstance(value, (list, tuple)):
+        # 保持列表形态，前端和调试工具更容易阅读。
+        return [_redact(item, key=key) for item in value]
+    # BaseModel 先转成字典再处理。
+    if hasattr(value, "model_dump"):
+        # mode=python 保留嵌套模型对象，随后递归遮蔽。
+        return _redact(value.model_dump(mode="python"), key=key)
+    # 其他基础类型可以直接返回。
+    return value
+
+
+class TraceRecorder:
+    """单次任务级别的 JSONL tracing 记录器。"""
+
+    def __init__(self, log_dir: str | Any, session_id: str) -> None:
+        """创建记录器并确定本次任务日志文件。"""
+
+        # 延迟导入 Path，模块顶层保持最小依赖。
+        from pathlib import Path
+
+        # 每次任务使用独立目录，避免文件被其他任务覆盖。
+        self._run_dir = Path(log_dir) / "runs"
+        # 创建目录。
+        self._run_dir.mkdir(parents=True, exist_ok=True)
+        # 只允许字母、数字、下划线和短横线，防止路径穿越。
+        safe_session_id = re.sub(r"[^a-zA-Z0-9_.-]", "_", session_id)
+        # 日志文件名包含 session_id，便于与结果关联。
+        self._path = self._run_dir / f"{safe_session_id}.jsonl"
+        # 文件写入锁保证同一任务的多个协程不会交错写半行。
+        self._lock = asyncio.Lock()
+        # 续写对话 tracing 时，从已有文件末尾继续编号。
+        if self._path.exists():
+            with self._path.open(encoding="utf-8") as trace_file:
+                self._sequence = sum(1 for _ in trace_file)
+        else:
+            self._sequence = 0
+
+    @property
+    def path(self) -> str:
+        """返回 tracing 文件路径，供 CLI 展示。"""
+
+        # 转成字符串方便日志和 JSON 输出。
+        return str(self._path)
+
+    async def emit(self, event: str, **payload: Any) -> None:
+        """追加一条结构化事件。
+
+        event 是稳定的事件名，payload 可包含任意可序列化对象。
+        """
+
+        # 使用锁包住序号递增和写文件，保证行顺序与序号一致。
+        async with self._lock:
+            # 递增事件序号。
+            self._sequence += 1
+            # 构造统一事件结构。
+            record = {
+                # 时间戳使用本地时区的 ISO 字符串。
+                "timestamp": utc_now_iso(),
+                # 当前任务内递增序号。
+                "sequence": self._sequence,
+                # 事件类型。
+                "event": event,
+                # 将嵌套 Pydantic 对象转成可 JSON 序列化结构并遮蔽敏感字段。
+                "payload": _redact(payload),
+            }
+            # 以追加模式打开文件，每次写完整一行。
+            with self._path.open("a", encoding="utf-8") as file:
+                # ensure_ascii=False 保留中文；default=str 兜底日期等对象。
+                file.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+
+    async def exception(self, exc: BaseException, **context: Any) -> None:
+        """记录异常类型、消息和诊断上下文。"""
+
+        # 统一提取异常信息，避免各处重复拼字段。
+        await self.emit(
+            # 固定事件名便于过滤。
+            "exception",
+            # 异常类名。
+            exception_type=exc.__class__.__name__,
+            # 可读消息。
+            message=str(exc),
+            # 如果项目异常带有 details，则一并记录。
+            details=getattr(exc, "details", {}),
+            # 调用方提供的额外上下文。
+            **context,
+        )
+

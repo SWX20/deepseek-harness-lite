@@ -1,0 +1,16 @@
+# 核心运行时依赖：版本范围兼顾兼容性与可复现性。
+aiohttp>=3.9,<4
+pydantic>=2.7,<3
+python-dotenv>=1.0,<2
+loguru>=0.7,<1
+
+# MySQL 持久化依赖：通过官方 connector 访问 MySQL，避免额外 ORM 抽象。
+mysql-connector-python>=8.3,<10
+
+# 可选 FastAPI 接口依赖：不启动 HTTP 服务时可以不安装。
+fastapi>=0.110,<1
+uvicorn[standard]>=0.29,<1
+
+# 测试与开发工具：核心测试也支持 python -m unittest，不强依赖 pytest。
+pytest>=8,<9
+

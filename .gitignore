@@ -1,0 +1,32 @@
+# Python 字节码和缓存不应进入版本库。
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 虚拟环境目录由每位开发者在本机创建。
+.venv/
+venv/
+
+# 本地配置可能包含真实密钥，只提交 .env.example。
+.env
+.env.*
+!.env.example
+
+# 运行时数据、日志、SQLite 数据库和构建产物不提交。
+logs/*
+!logs/.gitkeep
+data/*
+!data/.gitkeep
+dist/
+build/
+*.egg-info/
+
+# 编辑器与操作系统临时文件。
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
