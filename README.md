@@ -281,6 +281,8 @@ MYSQL_DATABASE=harness_agent
 时间敏感搜索可按近一天、一周、一个月或一年筛选结果。输入
 `/fetch https://example.com` 请求模型调用 `web_fetch` 读取指定页面。`/reset`
 新建对话，`/help` 查看帮助，`/quit` 退出。搜索默认使用无需 Key 的 DuckDuckGo。
+TUI 会实时显示模型轮次、工具调用、搜索后端状态、抓取状态和耗时；完整事件仍写入
+`logs/runs/{session_id}.jsonl`。
 需要多后端融合时，在 `.env` 中配置 `WEBSEARCH_BACKENDS=duckduckgo,tavily` 和
 `TAVILY_API_KEY`；后端并行请求，按 Reciprocal Rank Fusion（RRF）融合并按规范化 URL
 去重。单一后端失败时保留其他后端结果并标记失败来源；所有后端失败会明确返回工具错误。
