@@ -49,7 +49,9 @@ async def run_tui() -> int:
                     print("用法：/search <关键词>")
                     continue
                 message = (
-                    f"请调用 websearch 工具搜索以下内容，并基于搜索结果用中文回答：{query}"
+                    "请调用 websearch 搜索以下内容，并直接依据搜索结果的标题、摘要和来源链接用中文回答。"
+                    "除非我明确要求读取或核验某个网页，否则不要调用 web_fetch 或 crawl_webpage；"
+                    f"如果搜索失败，请说明失败原因，不要猜测网址或反复抓取页面。查询：{query}"
                 )
 
             result = await runtime.agent.run_turn(session, message)
