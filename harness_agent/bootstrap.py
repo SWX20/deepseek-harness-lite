@@ -37,7 +37,12 @@ from harness_agent.storage.base import PageStore
 from harness_agent.storage.factory import create_page_store
 # 爬虫服务与配置。
 from harness_agent.tools.crawler import CrawlService, CrawlerConfig
-from harness_agent.tools.websearch import DuckDuckGoSearch
+from harness_agent.tools.websearch import (
+    DuckDuckGoSearch,
+    MultiBackendSearch,
+    SearchBackend,
+    TavilySearch,
+)
 
 
 @dataclass(slots=True)
@@ -200,10 +205,27 @@ def build_runtime(
         # 最大输出。
         max_tokens=settings.llm_max_tokens,
     )
+    # 按配置创建搜索后端；MultiBackendSearch 负责并发调用和结果融合。
+    search_backends: list[SearchBackend] = []
+    for backend_name in settings.websearch_backend_names:
+        if backend_name == "duckduckgo":
+            search_backends.append(
+                DuckDuckGoSearch(
+                    timeout_seconds=settings.websearch_timeout_seconds,
+                )
+            )
+        elif backend_name == "tavily":
+            search_backends.append(
+                TavilySearch(
+                    api_key=settings.tavily_api_key,
+                    timeout_seconds=settings.websearch_timeout_seconds,
+                )
+            )
+
     # 工具服务依赖。
     services: dict[str, Any] = {
-        # DuckDuckGo 搜索服务。
-        "websearch": DuckDuckGoSearch(),
+        # 多后端搜索服务。
+        "websearch": MultiBackendSearch(search_backends),
         # 爬虫服务。
         "crawler": crawler,
         # 存储服务。

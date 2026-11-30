@@ -14,7 +14,7 @@ from typing import Literal
 # load_dotenv 只负责把 .env 写入环境变量，不覆盖已经存在的系统变量。
 from dotenv import load_dotenv
 # BaseModel 和 Field 提供配置校验。
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # 当前文件位于 harness_agent/config.py，parents[1] 就是项目根目录。
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -64,6 +64,19 @@ class Settings(BaseModel):
     )
     # 选择启动时暴露给模型的工具集合。
     tool_preset: str = Field(default=_env("TOOL_PRESET", "research"), min_length=1)
+
+    # 逗号分隔的搜索后端列表；配置多个后端时并行查询并进行 RRF 融合。
+    websearch_backends: str = Field(
+        default=_env("WEBSEARCH_BACKENDS", "duckduckgo")
+    )
+    # Tavily Key 仅在 WEBSEARCH_BACKENDS 包含 tavily 时使用。
+    tavily_api_key: str = Field(default=_env("TAVILY_API_KEY", ""))
+    # 各搜索后端独立请求超时；后端并行运行，因此不会相加。
+    websearch_timeout_seconds: float = Field(
+        default=float(_env("WEBSEARCH_TIMEOUT_SECONDS", "15")),
+        gt=0,
+        le=120,
+    )
 
     # 模型供应商选择。
     llm_provider: Literal["deepseek", "openai_compatible", "mock"] = Field(
@@ -234,6 +247,40 @@ class Settings(BaseModel):
         # 返回标准值。
         return normalized
 
+    @field_validator("websearch_backends")
+    @classmethod
+    def normalize_websearch_backends(cls, value: str) -> str:
+        """校验并规范化搜索后端列表。"""
+
+        backends = [item.strip().lower() for item in value.split(",") if item.strip()]
+        allowed = {"duckduckgo", "tavily"}
+        invalid = sorted(set(backends) - allowed)
+        if invalid:
+            raise ValueError(
+                f"WEBSEARCH_BACKENDS 中存在未知后端 {invalid}；允许值为 {sorted(allowed)}"
+            )
+        if not backends:
+            raise ValueError("WEBSEARCH_BACKENDS 至少需要一个搜索后端")
+        if len(set(backends)) != len(backends):
+            raise ValueError("WEBSEARCH_BACKENDS 中不能重复配置后端")
+        return ",".join(backends)
+
+    @field_validator("tavily_api_key")
+    @classmethod
+    def normalize_tavily_api_key(cls, value: str) -> str:
+        return value.strip()
+
+    @model_validator(mode="after")
+    def require_tavily_key_when_enabled(self) -> "Settings":
+        if "tavily" in self.websearch_backend_names and (
+            not self.tavily_api_key
+            or self.tavily_api_key.startswith("replace-with")
+        ):
+            raise ValueError(
+                "WEBSEARCH_BACKENDS 启用 tavily 时必须配置有效的 TAVILY_API_KEY"
+            )
+        return self
+
     @field_validator("deepseek_base_url", "openai_compatible_base_url")
     @classmethod
     def strip_trailing_slash(cls, value: str) -> str:
@@ -263,6 +310,12 @@ class Settings(BaseModel):
         ):
             # 本地 Ollama 等服务可能不校验 key，但仍建议显式填写占位值。
             raise ValueError("请先在 .env 中配置 OPENAI_COMPATIBLE_API_KEY")
+
+    @property
+    def websearch_backend_names(self) -> tuple[str, ...]:
+        """返回规范化后的后端名称。"""
+
+        return tuple(self.websearch_backends.split(","))
 
 
 def load_settings() -> Settings:

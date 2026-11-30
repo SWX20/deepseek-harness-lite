@@ -29,7 +29,7 @@ Session 和 tracing 负责“可回放”，存储层负责“把结果留下来
 - 工具注册中心：装饰器注册、`pkgutil + importlib` 自动发现、自动生成 JSON Schema。
 - 工具 preset：按 `TOOL_PRESET` 限制模型可见、可执行的工具集合。
 - Agent 主循环：模型决策 -> 工具调用 -> 结果回填 -> 再决策 -> 最终答案。
-- 网页搜索：DuckDuckGo HTML 搜索工具返回标题、摘要和来源链接。
+- 网页搜索：DuckDuckGo HTML 与可选 Tavily 后端并行搜索，使用 RRF 排名融合、URL 去重并标注来源。
 - 网页读取：`web_fetch` 复用受 URL 安全策略保护的 crawler，读取指定页面但不持久化。
 - 循环保护：最大模型轮数、单工具超时、整个任务硬超时。
 - 网页爬虫：UA 轮换、请求超时、指数退避重试、逐跳重定向、按域名限速、并发上限。
@@ -69,7 +69,7 @@ deepseek-harness-lite/
 │   │   ├── base.py                  # ToolResult 重导出
 │   │   ├── crawl_tool.py            # crawl_webpage 工具插件
 │   │   ├── crawler.py               # 异步爬虫核心
-│   │   ├── websearch.py             # DuckDuckGo 搜索客户端
+│   │   ├── websearch.py             # DuckDuckGo/Tavily 客户端与融合服务
 │   │   ├── websearch_tool.py        # websearch 工具插件
 │   │   └── web_fetch_tool.py        # web_fetch 工具插件
 │   ├── storage/
@@ -279,8 +279,10 @@ MYSQL_DATABASE=harness_agent
 直接输入自然语言可进行多轮对话；每轮共享同一个 session 与消息历史。输入
 `/search DeepSeek tool calling` 强制要求模型调用 `websearch`；输入
 `/fetch https://example.com` 请求模型调用 `web_fetch` 读取指定页面。`/reset`
-新建对话，`/help` 查看帮助，`/quit` 退出。搜索使用 DuckDuckGo HTML 页面，不需要
-单独的搜索 API Key；若搜索站点不可用，工具会把明确错误交回 Agent。
+新建对话，`/help` 查看帮助，`/quit` 退出。搜索默认使用无需 Key 的 DuckDuckGo。
+需要多后端融合时，在 `.env` 中配置 `WEBSEARCH_BACKENDS=duckduckgo,tavily` 和
+`TAVILY_API_KEY`；后端并行请求，按 Reciprocal Rank Fusion（RRF）融合并按规范化 URL
+去重。单一后端失败时保留其他后端结果并标记失败来源；所有后端失败会明确返回工具错误。
 
 核心机制是模型适配器、工具注册中心、preset allowlist、会话消息历史和 Agent 工具调用循环。
 工具先自动发现，再由 `research` preset 决定模型可见和允许执行的工具。模型发回
@@ -536,7 +538,7 @@ async def search_web(args: SearchArgs, context: ToolContext):
 ## 14. 已知边界
 
 - `CRAWLER_RESPECT_ROBOTS` 当前只是配置预留，尚未真正请求和解析 `robots.txt`。
-- DuckDuckGo HTML 搜索依赖运行环境能访问 `html.duckduckgo.com`；容器网络受限时会得到明确工具错误，可配置网络代理或替换搜索服务。
+- DuckDuckGo HTML 搜索依赖运行环境能访问 `html.duckduckgo.com`；容器网络受限时可配置 Tavily 后端作为补充。多后端融合需要同时配置 Tavily API Key，测试时使用本地模拟后端，无需真实外网或 Key。
 - Agent 主循环使用非流式 `complete()`；适配器已支持流式，但 CLI/API 暂未接流式输出。
 - 会话保存在进程内存，进程重启后 `/sessions/{id}` 无法恢复历史会话。
 - 反爬识别基于正文长度和常见关键词，不能覆盖所有商业风控页面。

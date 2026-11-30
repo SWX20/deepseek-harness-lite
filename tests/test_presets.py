@@ -71,6 +71,24 @@ class ToolPresetTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(raised.exception.details["available"], ["research"])
 
+    def test_tavily_backend_requires_api_key(self) -> None:
+        """选择 Tavily 时必须提供 API Key。"""
+
+        with self.assertRaises(ValueError):
+            Settings(
+                llm_provider="mock",
+                websearch_backends="duckduckgo, tavily",
+                tavily_api_key="replace-with-tavily-api-key",
+            )
+
+    def test_search_backend_names_are_normalized(self) -> None:
+        settings = Settings(
+            llm_provider="mock",
+            websearch_backends=" DuckDuckGo ",
+        )
+
+        self.assertEqual(settings.websearch_backend_names, ("duckduckgo",))
+
     async def test_runtime_activates_configured_preset(self) -> None:
         """Runtime 装配会按配置激活工具集合。"""
 
@@ -80,6 +98,7 @@ class ToolPresetTests(unittest.IsolatedAsyncioTestCase):
                     Settings(
                         llm_provider="mock",
                         tool_preset="research",
+                        websearch_backends="duckduckgo",
                         log_dir=Path(temp_dir),
                     ),
                     initialize_storage=False,
@@ -88,6 +107,32 @@ class ToolPresetTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     [spec.name for spec in runtime.registry.list_specs()],
                     ["websearch", "web_fetch", "crawl_webpage"],
+                )
+                self.assertEqual(
+                    [backend.name for backend in runtime.agent.services["websearch"].backends],
+                    ["duckduckgo"],
+                )
+            finally:
+                await runtime.close()
+
+    async def test_runtime_builds_configured_search_backends(self) -> None:
+        """Runtime 按配置创建双搜索后端。"""
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with patch("harness_agent.bootstrap.configure_logging"):
+                runtime = build_runtime(
+                    Settings(
+                        llm_provider="mock",
+                        websearch_backends="duckduckgo,tavily",
+                        tavily_api_key="test-key",
+                        log_dir=Path(temp_dir),
+                    ),
+                    initialize_storage=False,
+                )
+            try:
+                self.assertEqual(
+                    [backend.name for backend in runtime.agent.services["websearch"].backends],
+                    ["duckduckgo", "tavily"],
                 )
             finally:
                 await runtime.close()

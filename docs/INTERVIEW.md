@@ -70,9 +70,12 @@ JSON Schema，也只有这些工具可以被 Agent 执行。新增工具需要�
 
 ### Q4：websearch、web_fetch 和 crawl_webpage 有什么区别？
 
-`websearch` 通过 DuckDuckGo 搜索并返回标题、摘要和 URL；`web_fetch` 只读取指定页面，
-复用 crawler 的逐跳重定向、大小限制和 SSRF 防护，但不写入数据库；
+`websearch` 可并发调用 DuckDuckGo 和 Tavily，将来源排名用 RRF 融合、按 URL 去重，
+并在结果中标注来源；单一后端失败时保留可用结果，全部失败时报告明确错误。
+`web_fetch` 只读取指定页面，复用 crawler 的逐跳重定向、大小限制和 SSRF 防护，但不写入数据库；
 `crawl_webpage` 是持久化导向的抓取工具。Agent 可以先搜索，再按需要读取来源页面。
+配置多个后端时使用 `WEBSEARCH_BACKENDS=duckduckgo,tavily`，并通过环境变量
+`TAVILY_API_KEY` 提供 Tavily 凭据。
 
 ### Q5：工具 JSON Schema 是怎么来的？
 
