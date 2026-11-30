@@ -277,7 +277,8 @@ MYSQL_DATABASE=harness_agent
 ```
 
 直接输入自然语言可进行多轮对话；每轮共享同一个 session 与消息历史。输入
-`/search DeepSeek tool calling` 强制要求模型调用 `websearch`；输入
+`/search DeepSeek tool calling` 强制要求模型调用 `websearch`；每轮请求都会注入当前日期时间，
+时间敏感搜索可按近一天、一周、一个月或一年筛选结果。输入
 `/fetch https://example.com` 请求模型调用 `web_fetch` 读取指定页面。`/reset`
 新建对话，`/help` 查看帮助，`/quit` 退出。搜索默认使用无需 Key 的 DuckDuckGo。
 需要多后端融合时，在 `.env` 中配置 `WEBSEARCH_BACKENDS=duckduckgo,tavily` 和

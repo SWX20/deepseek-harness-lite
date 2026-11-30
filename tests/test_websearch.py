@@ -39,6 +39,7 @@ SEARCH_HTML = """
 class WebSearchTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.received_query: str | None = None
+        self.received_time_filter: str | None = None
         self.received_tavily_payload: dict[str, object] | None = None
         app = web.Application()
         app.router.add_post("/html/", self.search_handler)
@@ -56,6 +57,7 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
     async def search_handler(self, request: web.Request) -> web.Response:
         form = await request.post()
         self.received_query = str(form.get("q", ""))
+        self.received_time_filter = str(form.get("df")) if form.get("df") else None
         return web.Response(text=SEARCH_HTML, content_type="text/html", charset="utf-8")
 
     async def tavily_handler(self, request: web.Request) -> web.Response:
@@ -88,9 +90,10 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
     async def test_search_posts_query_and_parses_results(self) -> None:
         service = DuckDuckGoSearch(endpoint=self.endpoint, timeout_seconds=2)
 
-        results = await service.search("  example query  ", limit=3)
+        results = await service.search("  example query  ", limit=3, time_range="week")
 
         self.assertEqual(self.received_query, "example query")
+        self.assertEqual(self.received_time_filter, "w")
         self.assertEqual(results[0].url, "https://example.com/article")
 
     async def test_tavily_posts_query_and_filters_invalid_result_urls(self) -> None:
@@ -100,10 +103,11 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
             timeout_seconds=2,
         )
 
-        results = await service.search("  example query  ", limit=3)
+        results = await service.search("  example query  ", limit=3, time_range="month")
 
         self.assertEqual(self.received_tavily_payload["query"], "example query")
         self.assertEqual(self.received_tavily_payload["api_key"], "test-key")
+        self.assertEqual(self.received_tavily_payload["time_range"], "month")
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0].sources, ["tavily"])
         self.assertTrue(results[0].url.startswith("https://example.com/"))
@@ -114,7 +118,13 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
                 self.name = name
                 self.results = results
 
-            async def search(self, query: str, *, limit: int = 5):
+            async def search(
+                self,
+                query: str,
+                *,
+                limit: int = 5,
+                time_range: str | None = None,
+            ):
                 return self.results[:limit]
 
         result_a = WebSearchResult(
@@ -145,7 +155,7 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
             ]
         )
 
-        response = await service.search("example query", limit=3)
+        response = await service.search("example query", limit=3, time_range="week")
 
         self.assertEqual(response.successful_backends, ["duckduckgo", "tavily"])
         self.assertEqual(response.failed_backends, {})
@@ -164,7 +174,13 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         class SuccessfulBackend:
             name = "duckduckgo"
 
-            async def search(self, query: str, *, limit: int = 5):
+            async def search(
+                self,
+                query: str,
+                *,
+                limit: int = 5,
+                time_range: str | None = None,
+            ):
                 return [
                     WebSearchResult(
                         title="Available result",
@@ -176,7 +192,13 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         class FailedBackend:
             name = "tavily"
 
-            async def search(self, query: str, *, limit: int = 5):
+            async def search(
+                self,
+                query: str,
+                *,
+                limit: int = 5,
+                time_range: str | None = None,
+            ):
                 raise WebSearchError("provider unavailable")
 
         response = await MultiBackendSearch(
@@ -191,7 +213,13 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
             def __init__(self, name: str) -> None:
                 self.name = name
 
-            async def search(self, query: str, *, limit: int = 5):
+            async def search(
+                self,
+                query: str,
+                *,
+                limit: int = 5,
+                time_range: str | None = None,
+            ):
                 raise WebSearchError("provider unavailable")
 
         with self.assertRaises(WebSearchError) as raised:

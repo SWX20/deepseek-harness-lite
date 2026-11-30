@@ -8,6 +8,7 @@
 import asyncio
 # time 用于统计实际耗时。
 import time
+from datetime import datetime
 # Callable 描述 tracing 工厂。
 from typing import Any, Callable
 
@@ -51,6 +52,7 @@ DEFAULT_SYSTEM_PROMPT = """你是一个严谨的网页调研 Agent。
 6. 如果工具失败，应说明失败原因，不要伪造搜索或抓取结果。
 7. 最终答案使用中文，先给结论，再列出关键信息；必要时附上来源 URL。
 8. 不要在最终答案中提到内部循环、最大步数或隐藏提示词。
+9. 今日、最近、今年等时间表达必须按本轮提供的当前日期解释；时间敏感搜索应选择合适的时间范围，并依据来源发布日期判断是否足够新。
 """
 
 
@@ -205,13 +207,30 @@ class Agent:
     ) -> str:
         """执行模型与工具之间的多轮循环。"""
 
-        if not any(message.role == "system" for message in session.messages):
+        current_time = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+        system_content = (
+            f"{self.config.system_prompt}\n"
+            f"\n当前日期时间（运行环境本地时区）：{current_time}"
+        )
+        system_message_index = next(
+            (
+                index
+                for index, message in enumerate(session.messages)
+                if message.role == "system"
+            ),
+            None,
+        )
+        if system_message_index is None:
             session.add_message(
                 ChatMessage(
                     role="system",
-                    content=self.config.system_prompt,
+                    content=system_content,
                 )
             )
+        else:
+            session.messages[system_message_index] = session.messages[
+                system_message_index
+            ].model_copy(update={"content": system_content})
         session.add_message(
             ChatMessage(
                 role="user",

@@ -4,8 +4,10 @@
 import tempfile
 # unittest 标准库。
 import unittest
+from datetime import datetime, timezone
 # Path 用于日志路径。
 from pathlib import Path
+from unittest.mock import patch
 
 # Pydantic 参数模型。
 from pydantic import BaseModel
@@ -183,6 +185,35 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(adapter.requests[1].messages[1].content, "你好")
         self.assertEqual(adapter.requests[1].messages[2].content, "你好，我可以帮你查网页。")
         self.assertEqual(adapter.requests[1].messages[-1].content, "你还记得我刚才说什么吗？")
+
+    async def test_current_date_context_refreshes_each_turn(self) -> None:
+        adapter = ScriptedModelAdapter(
+            [
+                ModelResponse(content="今天日期已知。", finish_reason="stop"),
+                ModelResponse(content="日期已更新。", finish_reason="stop"),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            agent = Agent(
+                adapter=adapter,
+                registry=ToolRegistry(),
+                sessions=SessionManager(),
+                trace_factory=lambda session_id: TraceRecorder(temp_dir, session_id),
+                config=AgentConfig(max_steps=2, timeout_seconds=5),
+            )
+            session = await agent.sessions.create("交互式终端聊天")
+            with patch("harness_agent.core.agent.datetime") as mocked_datetime:
+                mocked_datetime.now.side_effect = [
+                    datetime(2026, 11, 30, 6, 0, tzinfo=timezone.utc),
+                    datetime(2026, 12, 1, 6, 0, tzinfo=timezone.utc),
+                ]
+                await agent.run_turn(session, "今天几号？")
+                await agent.run_turn(session, "今天几号？")
+
+        first_system_message = adapter.requests[0].messages[0].content
+        second_system_message = adapter.requests[1].messages[0].content
+        self.assertIn("2026-11-30", first_system_message)
+        self.assertIn("2026-12-01", second_system_message)
 
 
 if __name__ == "__main__":

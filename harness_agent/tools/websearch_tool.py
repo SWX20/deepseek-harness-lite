@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from harness_agent.core.exceptions import WebSearchError
 from harness_agent.core.registry import ToolContext, tool
 from harness_agent.core.schemas import ToolResult
+from harness_agent.tools.websearch import SearchTimeRange
 
 
 class WebSearchArgs(BaseModel):
@@ -14,6 +15,10 @@ class WebSearchArgs(BaseModel):
 
     query: str = Field(min_length=1, max_length=400, description="要搜索的关键词或问题")
     max_results: int = Field(default=5, ge=1, le=10, description="最多返回的结果数")
+    time_range: SearchTimeRange | None = Field(
+        default=None,
+        description="近期搜索范围；仅在需要近期信息时设置为 day、week、month 或 year",
+    )
 
     @field_validator("query")
     @classmethod
@@ -28,6 +33,7 @@ class WebSearchArgs(BaseModel):
     name="websearch",
     description=(
         "使用配置的多个搜索后端搜索公开网页，合并去重后返回标题、链接和摘要。"
+        "时间敏感问题可设置 time_range 限定近一天、一周、一个月或一年。"
         "当用户询问最新信息、要求搜索网页或未提供具体 URL 时调用。"
     ),
     timeout_seconds=20.0,
@@ -39,7 +45,17 @@ async def websearch(args: WebSearchArgs, context: ToolContext) -> ToolResult:
     if service is None:
         raise WebSearchError("搜索服务未注入，请检查 Runtime 装配")
 
-    response = await service.search(args.query, limit=args.max_results)
+    response = await service.search(
+        args.query,
+        limit=args.max_results,
+        time_range=args.time_range,
+    )
+    time_range_label = {
+        "day": "近一天",
+        "week": "近一周",
+        "month": "近一个月",
+        "year": "近一年",
+    }.get(args.time_range)
     if response.results:
         formatted_results = []
         for index, result in enumerate(response.results, start=1):
@@ -52,7 +68,8 @@ async def websearch(args: WebSearchArgs, context: ToolContext) -> ToolResult:
             )
         content = (
             f"搜索关键词：{args.query}\n"
-            f"成功后端：{', '.join(response.successful_backends)}\n"
+            + (f"时间范围：{time_range_label}\n" if time_range_label else "")
+            + f"成功后端：{', '.join(response.successful_backends)}\n"
             + "\n".join(formatted_results)
         )
     else:
@@ -71,6 +88,7 @@ async def websearch(args: WebSearchArgs, context: ToolContext) -> ToolResult:
         content=content,
         structured_data={
             "query": args.query,
+            "time_range": args.time_range,
             "results": [
                 result.model_dump(mode="json") for result in response.results
             ],

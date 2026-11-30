@@ -72,6 +72,8 @@ JSON Schema，也只有这些工具可以被 Agent 执行。新增工具需要�
 
 `websearch` 可并发调用 DuckDuckGo 和 Tavily，将来源排名用 RRF 融合、按 URL 去重，
 并在结果中标注来源；单一后端失败时保留可用结果，全部失败时报告明确错误。
+Agent 每轮会把运行环境的当前日期时间加入系统上下文，搜索工具支持近一天、一周、
+一个月和一年的时间过滤，避免把相对日期按静态年份解释。
 `web_fetch` 只读取指定页面，复用 crawler 的逐跳重定向、大小限制和 SSRF 防护，但不写入数据库；
 `crawl_webpage` 是持久化导向的抓取工具。Agent 可以先搜索，再按需要读取来源页面。
 配置多个后端时使用 `WEBSEARCH_BACKENDS=duckduckgo,tavily`，并通过环境变量

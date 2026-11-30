@@ -4,7 +4,7 @@ import asyncio
 import json
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from typing import Protocol
+from typing import Literal, Protocol
 from urllib.parse import parse_qs, parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import aiohttp
@@ -16,6 +16,7 @@ from harness_agent.core.exceptions import WebSearchError
 DUCKDUCKGO_HTML_URL = "https://html.duckduckgo.com/html/"
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 MAX_SEARCH_RESPONSE_BYTES = 1_000_000
+SearchTimeRange = Literal["day", "week", "month", "year"]
 
 
 class WebSearchResult(BaseModel):
@@ -44,7 +45,13 @@ class SearchBackend(Protocol):
 
     name: str
 
-    async def search(self, query: str, *, limit: int = 5) -> list[WebSearchResult]:
+    async def search(
+        self,
+        query: str,
+        *,
+        limit: int = 5,
+        time_range: SearchTimeRange | None = None,
+    ) -> list[WebSearchResult]:
         """执行一次搜索并按相关性返回结果。"""
 
 
@@ -164,15 +171,30 @@ class DuckDuckGoSearch:
         self.timeout_seconds = timeout_seconds
         self.max_response_bytes = max_response_bytes
 
-    async def search(self, query: str, *, limit: int = 5) -> list[WebSearchResult]:
-        normalized_query = _validate_search_request(query, limit)
+    async def search(
+        self,
+        query: str,
+        *,
+        limit: int = 5,
+        time_range: SearchTimeRange | None = None,
+    ) -> list[WebSearchResult]:
+        normalized_query = _validate_search_request(query, limit, time_range)
 
         timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
+        date_filter = {
+            "day": "d",
+            "week": "w",
+            "month": "m",
+            "year": "y",
+        }
+        form_data = {"q": normalized_query}
+        if time_range is not None:
+            form_data["df"] = date_filter[time_range]
         try:
             async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
                 async with session.post(
                     self.endpoint,
-                    data={"q": normalized_query},
+                    data=form_data,
                     headers={
                         "User-Agent": (
                             "Mozilla/5.0 (compatible; DeepSeekHarnessLite/0.1; "
@@ -237,19 +259,28 @@ class TavilySearch:
         self.timeout_seconds = timeout_seconds
         self.max_response_bytes = max_response_bytes
 
-    async def search(self, query: str, *, limit: int = 5) -> list[WebSearchResult]:
-        normalized_query = _validate_search_request(query, limit)
+    async def search(
+        self,
+        query: str,
+        *,
+        limit: int = 5,
+        time_range: SearchTimeRange | None = None,
+    ) -> list[WebSearchResult]:
+        normalized_query = _validate_search_request(query, limit, time_range)
         timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
+        request_payload: dict[str, object] = {
+            "api_key": self.api_key,
+            "query": normalized_query,
+            "search_depth": "basic",
+            "max_results": limit,
+        }
+        if time_range is not None:
+            request_payload["time_range"] = time_range
         try:
             async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
                 async with session.post(
                     self.endpoint,
-                    json={
-                        "api_key": self.api_key,
-                        "query": normalized_query,
-                        "search_depth": "basic",
-                        "max_results": limit,
-                    },
+                    json=request_payload,
                     headers={"Accept": "application/json"},
                 ) as response:
                     if not 200 <= response.status < 300:
@@ -330,10 +361,23 @@ class MultiBackendSearch:
         self.backends = backends
         self.rrf_k = rrf_k
 
-    async def search(self, query: str, *, limit: int = 5) -> WebSearchResponse:
-        normalized_query = _validate_search_request(query, limit)
+    async def search(
+        self,
+        query: str,
+        *,
+        limit: int = 5,
+        time_range: SearchTimeRange | None = None,
+    ) -> WebSearchResponse:
+        normalized_query = _validate_search_request(query, limit, time_range)
         outcomes = await asyncio.gather(
-            *(backend.search(normalized_query, limit=limit) for backend in self.backends),
+            *(
+                backend.search(
+                    normalized_query,
+                    limit=limit,
+                    time_range=time_range,
+                )
+                for backend in self.backends
+            ),
             return_exceptions=True,
         )
 
@@ -402,12 +446,18 @@ class MultiBackendSearch:
         )
 
 
-def _validate_search_request(query: str, limit: int) -> str:
+def _validate_search_request(
+    query: str,
+    limit: int,
+    time_range: SearchTimeRange | None,
+) -> str:
     normalized_query = query.strip()
     if not normalized_query:
         raise WebSearchError("搜索关键词不能为空")
     if not 1 <= limit <= 10:
         raise WebSearchError("搜索结果数量必须在 1 到 10 之间")
+    if time_range not in {None, "day", "week", "month", "year"}:
+        raise WebSearchError("搜索时间范围必须是 day、week、month 或 year")
     return normalized_query
 
 
