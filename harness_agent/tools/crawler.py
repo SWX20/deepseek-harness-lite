@@ -14,6 +14,7 @@ import random
 import re
 # time 用于记录请求耗时。
 import time
+from collections import OrderedDict
 # dataclass 用于限速器内部状态。
 from dataclasses import dataclass
 # datetime 和 timezone 生成抓取时间。
@@ -121,6 +122,8 @@ class CrawlPage(BaseModel):
     content_hash: str
     # 原始响应字节数。
     response_bytes: int
+    # 本次结果是否来自进程内缓存。
+    cached: bool = False
 
     @classmethod
     def from_extracted(
@@ -231,6 +234,8 @@ class CrawlService:
         config: CrawlerConfig,
         *,
         session: aiohttp.ClientSession | None = None,
+        cache_ttl_seconds: float = 300.0,
+        cache_size: int = 64,
     ) -> None:
         """创建抓取服务。"""
 
@@ -256,6 +261,12 @@ class CrawlService:
         self._session = session
         # 防止并发初始化创建多个 Session。
         self._session_lock = asyncio.Lock()
+        if cache_ttl_seconds < 0 or cache_size < 0:
+            raise ValueError("页面缓存参数不能为负数")
+        # 已抓取页面按 URL 和正文上限缓存，避免重复请求同一页面。
+        self.cache_ttl_seconds = cache_ttl_seconds
+        self.cache_size = cache_size
+        self._page_cache: OrderedDict[str, tuple[float, CrawlPage]] = OrderedDict()
 
     async def _get_session(self) -> aiohttp.ClientSession:
         """惰性创建共享 aiohttp Session。"""
@@ -314,18 +325,41 @@ class CrawlService:
             "DNT": "1",
         }
 
-    async def crawl(self, raw_url: str, *, max_chars: int | None = None) -> CrawlPage:
+    async def crawl(
+        self,
+        raw_url: str,
+        *,
+        max_chars: int | None = None,
+        max_retries_override: int | None = None,
+    ) -> CrawlPage:
         """抓取并清洗一个页面。"""
 
         # 规范化输入 URL。
         requested_url = normalize_url(raw_url)
+        # 限制字符数不能超过全局配置上限，避免模型请求指定超大值。
+        effective_max_chars = min(
+            self.config.max_chars,
+            max_chars or self.config.max_chars,
+        )
+        cache_key = f"{requested_url}|{effective_max_chars}"
+        if self.cache_ttl_seconds > 0 and self.cache_size > 0:
+            cached = self._page_cache.get(cache_key)
+            if cached is not None:
+                stored_at, page = cached
+                if time.monotonic() - stored_at <= self.cache_ttl_seconds:
+                    self._page_cache.move_to_end(cache_key)
+                    return page.model_copy(update={"cached": True, "elapsed_ms": 0})
+                del self._page_cache[cache_key]
         # 记录任务开始时间。
         started = time.monotonic()
         # 并发信号量覆盖重定向和重试全过程。
         async with self._semaphore:
             # 最终状态、响应体和 UA 由内部方法返回。
             final_url, status_code, body, content_type, user_agent = (
-                await self._crawl_with_redirects(requested_url)
+                await self._crawl_with_redirects(
+                    requested_url,
+                    max_retries_override=max_retries_override,
+                )
             )
         # 只处理文本内容。
         if content_type and not any(
@@ -339,11 +373,6 @@ class CrawlService:
             )
         # 解码 bytes。
         html = self._decode_body(body, content_type)
-        # 限制字符数不能超过全局配置上限，避免模型请求指定超大值。
-        effective_max_chars = min(
-            self.config.max_chars,
-            max_chars or self.config.max_chars,
-        )
         # 提取正文。
         extracted = html_to_markdown(
             html,
@@ -371,7 +400,7 @@ class CrawlService:
         # 计算耗时。
         elapsed_ms = int((time.monotonic() - started) * 1000)
         # 返回结构化结果。
-        return CrawlPage.from_extracted(
+        page = CrawlPage.from_extracted(
             # 原始规范化 URL。
             requested_url=requested_url,
             # 最终 URL。
@@ -389,10 +418,18 @@ class CrawlService:
             # 响应体长度。
             response_bytes=len(body),
         )
+        if self.cache_ttl_seconds > 0 and self.cache_size > 0:
+            self._page_cache[cache_key] = (time.monotonic(), page.model_copy(deep=True))
+            self._page_cache.move_to_end(cache_key)
+            while len(self._page_cache) > self.cache_size:
+                self._page_cache.popitem(last=False)
+        return page
 
     async def _crawl_with_redirects(
         self,
         initial_url: str,
+        *,
+        max_retries_override: int | None = None,
     ) -> tuple[str, int, bytes, str, str]:
         """手动跟随重定向，并对每一跳重新做 SSRF 校验。"""
 
@@ -403,7 +440,10 @@ class CrawlService:
             # 每一跳都校验协议和 DNS 地址，防止跳转到内网。
             await self._url_validator.validate(current_url)
             # 发起请求并处理网络重试。
-            status, headers, body, user_agent = await self._request_with_retries(current_url)
+            status, headers, body, user_agent = await self._request_with_retries(
+                current_url,
+                max_retries_override=max_retries_override,
+            )
             # 判断是否重定向。
             if status in {301, 302, 303, 307, 308}:
                 # 超过允许跳数时停止。
@@ -440,13 +480,20 @@ class CrawlService:
     async def _request_with_retries(
         self,
         url: str,
+        *,
+        max_retries_override: int | None = None,
     ) -> tuple[int, dict[str, str], bytes, str]:
         """请求单个 URL，对网络错误、429 和 5xx 做指数退避重试。"""
 
         # 保存最后一次异常，所有重试失败后抛出。
         last_error: Exception | None = None
         # 总尝试次数 = 首次 + 重试。
-        total_attempts = self.config.max_retries + 1
+        max_retries = (
+            self.config.max_retries
+            if max_retries_override is None
+            else max_retries_override
+        )
+        total_attempts = max_retries + 1
         # 逐次尝试。
         for attempt in range(1, total_attempts + 1):
             # 每次尝试轮换 UA，降低单一指纹被识别概率。

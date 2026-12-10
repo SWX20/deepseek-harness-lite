@@ -53,7 +53,7 @@ class CrawlWebpageArgs(BaseModel):
         return normalize_url(value)
 
 
-def _format_for_model(page: Any, *, persisted: bool) -> str:
+def _format_for_model(page: Any, *, persisted: bool, limit_note: str = "") -> str:
     """把 CrawlPage 转换成适合模型阅读的纯文本。"""
 
     # 标题为空时使用“无标题”占位，避免输出混乱。
@@ -62,6 +62,7 @@ def _format_for_model(page: Any, *, persisted: bool) -> str:
     description = f"\n页面描述：{page.description}" if page.description else ""
     # 返回结构化标题、URL 和正文。
     return (
+        f"{limit_note}"
         f"页面标题：{title}\n"
         f"最终URL：{page.final_url}\n"
         f"抓取时间：{page.fetched_at.isoformat()}\n"
@@ -99,7 +100,15 @@ async def crawl_webpage(args: CrawlWebpageArgs, context: ToolContext) -> ToolRes
         max_chars=args.max_chars,
     )
     # 执行实际抓取。
-    page = await crawler.crawl(args.url, max_chars=args.max_chars)
+    server_limit = int(getattr(getattr(crawler, "config", None), "max_chars", args.max_chars))
+    effective_max_chars = min(args.max_chars, server_limit)
+    page = await crawler.crawl(args.url, max_chars=effective_max_chars)
+    limit_note = ""
+    if effective_max_chars < args.max_chars:
+        limit_note = (
+            f"注意：服务端正文上限为 {effective_max_chars} 字符，"
+            "本次返回已按该上限截断。\n"
+        )
     # 默认未持久化，存储成功后改为 True。
     persisted = False
     # 存储异常信息，写入结构化数据便于排查。
@@ -133,6 +142,9 @@ async def crawl_webpage(args: CrawlWebpageArgs, context: ToolContext) -> ToolRes
         "storage_error": storage_error,
         # 工具总耗时。
         "tool_elapsed_ms": elapsed_ms,
+        # 请求与最终生效的正文上限。
+        "requested_max_chars": args.max_chars,
+        "effective_max_chars": effective_max_chars,
     }
     # 记录完成事件。
     await context.tracer.emit(
@@ -145,7 +157,7 @@ async def crawl_webpage(args: CrawlWebpageArgs, context: ToolContext) -> ToolRes
     )
     # 返回给 Agent 的文本保持干净、可总结。
     return ToolResult(
-        content=_format_for_model(page, persisted=persisted),
+        content=_format_for_model(page, persisted=persisted, limit_note=limit_note),
         structured_data=structured,
         is_error=False,
     )

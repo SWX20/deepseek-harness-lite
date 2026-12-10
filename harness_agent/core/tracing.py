@@ -26,7 +26,7 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="milliseconds")
 
 
-def configure_logging(log_dir: str | Any) -> None:
+def configure_logging(log_dir: str | Any, *, console_level: str = "INFO") -> None:
     """配置 loguru 的控制台和滚动文件日志。"""
 
     # 将任意路径对象转换成字符串，兼容 pathlib.Path。
@@ -42,7 +42,7 @@ def configure_logging(log_dir: str | Any) -> None:
     logger.add(
         # sys.stderr 是标准错误流，不会污染 CLI 的标准输出结果。
         sink=lambda message: print(message, end=""),
-        level="INFO",
+        level=console_level,
         colorize=True,
         format="<green>{time:HH:mm:ss}</green> | <level>{level: <8}</level> | {message}",
     )

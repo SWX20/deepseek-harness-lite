@@ -39,7 +39,7 @@
 5. 如果响应包含 `tool_calls`：
    - 把 assistant 的工具调用消息加入上下文。
    - 用 Pydantic 校验工具参数。
-   - 执行工具，把结果包装成 `role=tool` 消息。
+   - 并发执行同一批互相独立的工具调用，再按请求顺序把结果包装成 `role=tool` 消息。
    - 记录工具轨迹和 tracing。
    - 进入下一轮。
 6. 如果没有工具调用且答案非空，返回最终答案。
@@ -70,12 +70,14 @@ JSON Schema，也只有这些工具可以被 Agent 执行。新增工具需要�
 
 ### Q4：websearch、web_fetch 和 crawl_webpage 有什么区别？
 
-`websearch` 可并发调用 DuckDuckGo 和 Tavily，将来源排名用 RRF 融合、按 URL 去重，
-并在结果中标注来源；单一后端失败时保留可用结果，全部失败时报告明确错误。
+`websearch` 可并发调用 DuckDuckGo 和 Tavily，也可为宽泛问题并发执行最多 3 组互补查询；
+将来源排名用 RRF 融合、按 URL 去重，并在结果中标注来源。单一请求失败时保留可用结果，
+全部搜索后端失败时报告明确错误。
 Agent 每轮会把运行环境的当前日期时间加入系统上下文，搜索工具支持近一天、一周、
 一个月和一年的时间过滤，避免把相对日期按静态年份解释。
 `web_fetch` 只读取指定页面，复用 crawler 的逐跳重定向、大小限制和 SSRF 防护，但不写入数据库；
-`crawl_webpage` 是持久化导向的抓取工具。Agent 可以先搜索，再按需要读取来源页面。
+`crawl_webpage` 是持久化导向的抓取工具。模型可在同一响应中请求搜索与抓取已知 URL，Agent 会并发执行；
+搜索返回 URL 之后，Agent 指引模型在下一轮用 `web_fetch` 读取最相关的一条结果，避免猜测地址或过量抓取。
 配置多个后端时使用 `WEBSEARCH_BACKENDS=duckduckgo,tavily`，并通过环境变量
 `TAVILY_API_KEY` 提供 Tavily 凭据。
 
@@ -108,6 +110,10 @@ OpenAI function calling 的 `tools` 结构。这样模型看到的 schema 和运
 `StreamEvent`，事件类型包括 `text_delta`、`tool_call_delta`、`done`。工具调用的参数
 JSON 在流中会被拆成多个片段，`aggregate_stream()` 按 `index` 聚合 ID、名称和参数字符串，
 最后复用 `ToolCall.from_openai_dict()` 解析。
+
+Agent 主循环接受可选的 `on_text` 回调。TUI 传入回调时走 `stream()`，把文本增量直接
+打印到终端，同时按 `index` 聚合工具调用后继续执行；CLI 和 FastAPI 不传回调，仍走
+`complete()`。
 
 ### Q9：SSE 解析有哪些坑？
 
@@ -274,7 +280,7 @@ JSONL 的好处是追加写简单、可被 `jq` 或日志系统逐行消费，�
 ## 6. 可以主动说明的不足
 
 - `robots.txt` 只预留配置，尚未实现解析。
-- Agent 主循环暂未接入流式输出。
+- TUI 已接入流式输出，CLI 和 FastAPI 尚未提供 SSE 接口。
 - 会话保存在内存，进程重启会丢失。
 - HTML 清洗是规则式实现，复杂页面效果有限。
 - 反爬识别是启发式，不是通用风控对抗。

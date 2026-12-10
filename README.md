@@ -157,8 +157,8 @@ deepseek-harness-lite/
 2. `bootstrap.py` 创建模型适配器、工具注册中心、爬虫服务、存储和 `SessionManager`。
 3. `Agent.run()` 创建独立 `AgentSession`，写入系统提示词和用户任务。
 4. 每轮把 `messages` 和自动生成的工具 JSON Schema 发给模型。
-5. 模型返回 `tool_calls` 时，注册中心用 Pydantic 校验参数并执行工具。
-6. 工具结果以 `role=tool` 消息回填，模型进入下一轮决策。
+5. 模型返回一个或多个 `tool_calls` 时，注册中心用 Pydantic 校验参数，并发执行同一批工具调用。
+6. 工具结果按模型请求顺序以 `role=tool` 消息回填，模型进入下一轮决策。
 7. 模型不再请求工具时输出最终答案，任务状态更新为 `completed`。
 8. 全过程写入 `logs/runs/{session_id}.jsonl`，网页正文写入存储。
 
@@ -277,16 +277,28 @@ MYSQL_DATABASE=harness_agent
 ```
 
 直接输入自然语言可进行多轮对话；每轮共享同一个 session 与消息历史。输入
-`/search DeepSeek tool calling` 强制要求模型调用 `websearch`；每轮请求都会注入当前日期时间，
+`/search DeepSeek tool calling` 先调用 `websearch`，摘要足够时直接回答；需要核验时再调用
+`web_fetch` 读取最相关的一条页面，最多尝试一次。每轮请求都会注入当前日期时间，
 时间敏感搜索可按近一天、一周、一个月或一年筛选结果。输入
 `/fetch https://example.com` 请求模型调用 `web_fetch` 读取指定页面。`/reset`
 新建对话，`/help` 查看帮助，`/quit` 退出。搜索默认使用无需 Key 的 DuckDuckGo。
 TUI 会实时显示模型轮次、工具调用、搜索后端状态、抓取状态和耗时；完整事件仍写入
-`logs/runs/{session_id}.jsonl`。
+`logs/runs/{session_id}.jsonl`。输入、启动配置和最终回答使用自适应宽度的终端卡片显示，
+长回答会按中英文显示宽度自动换行。
+启动面板会显示 DSH-01 小机器人；待机、搜索、读取、完成和失败使用不同表情，
+工具进度和回答区也使用对应的彩色状态行。
+搜索整体不可用时，Agent 会停止重试，基于已有摘要和模型知识给出回答，并明确标注
+未联网核实、信息可能过期。
+`websearch` 会自动预读最相关页面的正文；工具型回答生成后还会执行一次事实核验，
+修正缺少来源支持或与工具结果冲突的陈述，TUI 会显示核验状态和修订后的回答。
+输出前还会并发检查回答中的链接，只保留跟随重定向后返回 `2xx/3xx` 的地址；
+失效链接会被移除，回答缺少可用来源时会从已执行的工具结果中补充可访问来源。
+开启链接校验时，TUI 会在校验完成后一次性显示最终回答，避免失效地址先写入终端。
 需要多后端融合时，在 `.env` 中配置 `WEBSEARCH_BACKENDS=duckduckgo,tavily` 和
 `TAVILY_API_KEY`；后端并行请求，按 Reciprocal Rank Fusion（RRF）融合并按规范化 URL
-去重。单一后端失败时保留其他后端结果并标记失败来源；所有后端失败会明确返回工具错误。
-
+去重。宽泛问题会并发执行最多 3 组互补查询，默认合并返回 8 条结果；每个补充查询都会
+对配置的后端发起额外请求。单一请求失败时保留其他结果并标记失败项；所有后端失败会
+明确返回工具错误。
 核心机制是模型适配器、工具注册中心、preset allowlist、会话消息历史和 Agent 工具调用循环。
 工具先自动发现，再由 `research` preset 决定模型可见和允许执行的工具。模型发回
 `tool_calls` 后，Agent 校验参数、执行工具、把 `role=tool` 结果追加到同一会话，
@@ -344,8 +356,14 @@ curl -X POST http://127.0.0.1:8080/tasks \
 curl http://127.0.0.1:8080/sessions/你的session_id
 ```
 
+配置 `API_AUTH_TOKEN` 后，`/tasks` 和 `/sessions/{id}` 需要携带
+`Authorization: Bearer <token>` 或 `X-API-Key: <token>`；`/health` 保持公开。
+在同一时间执行的任务达到 `API_MAX_CONCURRENT_TASKS` 后，最多允许
+`API_MAX_QUEUED_TASKS` 个请求排队，超出时返回 503。
+
 `/tasks` 返回结构化的 `AgentRunResult`；任务失败时 HTTP 仍为 200，调用方应检查
-`success` 字段。`/sessions/{id}` 查询内存中的完整会话，进程重启后会丢失。
+`success` 字段。`/sessions/{id}` 默认只返回会话元数据和工具摘要，加上
+`?include_content=true` 才返回完整消息与正文。会话仍保存在进程内存，进程重启后会丢失。
 
 ## 7. 测试教程
 
@@ -430,7 +448,30 @@ python examples/mock_demo.py
 | `LLM_MAX_RETRIES` | `2` | 模型 429/5xx/网络错误重试次数 |
 | `AGENT_MAX_STEPS` | `5` | 最大模型决策轮数 |
 | `AGENT_TIMEOUT_SECONDS` | `90` | 整个任务硬超时 |
+| `AGENT_MAX_CONTEXT_CHARS` | `48000` | 发给模型的历史字符预算，超出后按完整轮次裁剪 |
+| `AGENT_MAX_SEARCH_CALLS` | `2` | 单轮任务最多执行的搜索调用次数 |
+| `AGENT_MAX_FETCH_CALLS` | `2` | 单轮任务最多执行的网页读取次数 |
+| `AGENT_VERIFY_ANSWERS` | `true` | 工具型回答是否执行事实核验 |
+| `AGENT_VERIFY_MIN_CHARS` | `120` | 短于该长度的回答跳过核验 |
+| `AGENT_VERIFY_LINKS` | `true` | 输出前检查回答中的链接是否可访问 |
+| `AGENT_LINK_CHECK_TIMEOUT_SECONDS` | `5` | 单个链接的检查超时 |
+| `AGENT_LINK_CHECK_CONCURRENCY` | `4` | 同时检查的链接数量 |
+| `AGENT_LINK_CHECK_CACHE_TTL_SECONDS` | `600` | 可访问链接结果的缓存时间，0 表示禁用 |
+| `AGENT_LINK_CHECK_CACHE_SIZE` | `256` | 可访问链接结果最多缓存的条目数 |
+| `SESSION_MAX_COUNT` | `200` | 内存会话数量上限 |
+| `SESSION_TTL_SECONDS` | `7200` | 会话空闲回收时间 |
 | `TOOL_PRESET` | `research` | 启用的工具集合 |
+| `WEBSEARCH_BACKENDS` | `duckduckgo` | 搜索后端列表：`duckduckgo`、`tavily` |
+| `TAVILY_API_KEY` | 空 | 启用 Tavily 时必需 |
+| `WEBSEARCH_TIMEOUT_SECONDS` | `15` | 每个搜索后端的独立请求超时 |
+| `WEBSEARCH_MAX_RETRIES` | `2` | 搜索后端 429/5xx/网络错误重试次数 |
+| `WEBSEARCH_RETRY_BASE_DELAY_SECONDS` | `0.5` | 搜索重试的基础退避秒数 |
+| `WEBSEARCH_CACHE_TTL_SECONDS` | `300` | 相同查询的缓存时间，0 表示禁用 |
+| `WEBSEARCH_CACHE_SIZE` | `128` | 搜索缓存最多保留的查询数 |
+| `WEBSEARCH_MAX_PER_DOMAIN` | `2` | 融合结果中同一域名最多保留的条数 |
+| `WEBSEARCH_PREFETCH_RESULTS` | `2` | 搜索后自动预读的结果数，0 表示关闭 |
+| `WEBSEARCH_PREFETCH_TIMEOUT_SECONDS` | `4` | 单个预读页面的超时 |
+| `WEBSEARCH_PREFETCH_MAX_CHARS` | `3000` | 预读页面回填的最大字符数 |
 | `CRAWLER_TIMEOUT_SECONDS` | `15` | 单次网页请求超时 |
 | `CRAWLER_MAX_RETRIES` | `3` | 网页网络错误与 5xx 重试次数 |
 | `CRAWLER_MAX_CONCURRENCY` | `8` | 进程内网页并发上限 |
@@ -438,11 +479,15 @@ python examples/mock_demo.py
 | `CRAWLER_MAX_REDIRECTS` | `5` | 最大重定向跳数 |
 | `CRAWLER_MAX_BYTES` | `2097152` | 单页最大响应体 2 MiB |
 | `CRAWLER_MAX_CHARS` | `12000` | 回填模型的正文上限 |
+| `CRAWLER_CACHE_TTL_SECONDS` | `300` | 已抓取页面的缓存时间 |
+| `CRAWLER_CACHE_SIZE` | `64` | 页面缓存最多保留的条目数 |
 | `CRAWLER_ALLOW_PRIVATE_NETWORK` | `false` | 是否允许访问内网，仅测试可开 |
 | `CRAWLER_RESPECT_ROBOTS` | `false` | 合规开关，当前版本仅预留 |
 | `STORAGE_BACKEND` | `sqlite` | `sqlite` 或 `mysql` |
 | `STORAGE_REQUIRED` | `false` | 存储失败是否让任务失败 |
 | `API_MAX_CONCURRENT_TASKS` | `4` | FastAPI 同时执行的 Agent 任务上限 |
+| `API_MAX_QUEUED_TASKS` | `16` | 并发满后允许排队的任务数，0 表示立即拒绝 |
+| `API_AUTH_TOKEN` | 空 | 可选 API Token，为空时不启用鉴权 |
 
 ## 9. MySQL 持久化
 
@@ -465,8 +510,12 @@ README 中的指标分为“已配置能力”和“待实测指标”，避免�
 
 - 单进程网页并发上限：默认 8，可通过 `CRAWLER_MAX_CONCURRENCY` 调整。
 - FastAPI Agent 并发上限：默认 4，可通过 `API_MAX_CONCURRENT_TASKS` 调整。
+- FastAPI 排队上限：默认 16，可通过 `API_MAX_QUEUED_TASKS` 调整。
 - 网页请求超时：默认 15 秒。
 - 网页重试：默认 3 次，指数退避，带抖动。
+- 搜索缓存：默认 300 秒，LRU 128 条，可通过 `WEBSEARCH_CACHE_*` 调整。
+- 页面缓存：默认 300 秒，LRU 64 条，可通过 `CRAWLER_CACHE_*` 调整。
+- 单轮工具预算：默认最多 2 次搜索、2 次网页读取，超出后基于已有结果收尾。
 - 模型重试：默认 2 次，支持 `Retry-After`。
 - 单任务最大决策轮数：默认 5 轮。
 - 单任务硬超时：默认 90 秒。
@@ -542,8 +591,9 @@ async def search_web(args: SearchArgs, context: ToolContext):
 
 - `CRAWLER_RESPECT_ROBOTS` 当前只是配置预留，尚未真正请求和解析 `robots.txt`。
 - DuckDuckGo HTML 搜索依赖运行环境能访问 `html.duckduckgo.com`；容器网络受限时可配置 Tavily 后端作为补充。多后端融合需要同时配置 Tavily API Key，测试时使用本地模拟后端，无需真实外网或 Key。
-- Agent 主循环使用非流式 `complete()`；适配器已支持流式，但 CLI/API 暂未接流式输出。
-- 会话保存在进程内存，进程重启后 `/sessions/{id}` 无法恢复历史会话。
+- TUI 已接入流式输出，回答会逐字打印；CLI 和 FastAPI 仍使用非流式结果。
+- 会话保存在进程内存，受 `SESSION_MAX_COUNT` 和 `SESSION_TTL_SECONDS` 约束，
+  进程重启后 `/sessions/{id}` 无法恢复历史会话。
 - 反爬识别基于正文长度和常见关键词，不能覆盖所有商业风控页面。
 - HTML 清洗是规则式实现，复杂单页应用可能需要浏览器渲染或 Readability 类算法。
 - 默认 SQLite 适合单机实验；多实例部署应改用 MySQL 并增加任务队列。
@@ -600,7 +650,7 @@ pip install mysql-connector-python
 
 1. 增加 `robots.txt` 解析和缓存，完善合规抓取。
 2. 增加搜索工具、文件读取工具、PDF 解析工具，形成工具生态。
-3. 为 Agent 接入流式输出，CLI 逐字打印，FastAPI 使用 SSE。
+3. 为 CLI 和 FastAPI 接入流式输出，FastAPI 使用 SSE。
 4. 用 Redis 保存会话和分布式限流状态，支持多实例部署。
 5. 增加任务队列和幂等键，避免重复抓取相同 URL。
 6. 引入正文相似度去重和增量更新，利用 `content_hash` 做变更检测。
@@ -620,6 +670,6 @@ pip install mysql-connector-python
 - 配置模板：`.env.example`
 - MySQL 建表：`harness_agent/storage/schema.sql`
 - 启动脚本：`scripts/run_cli.ps1`、`scripts/run_api.ps1`、`scripts/run_tests.ps1` 及 `.sh` 版本
-- 测试示例：`tests/` 下 8 个测试模块
+- 测试示例：`tests/` 下按模块拆分的 14 个测试文件
 - 部署与测试文档：本 README
 - 面试问答：`docs/INTERVIEW.md`

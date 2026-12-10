@@ -43,6 +43,7 @@ from harness_agent.tools.websearch import (
     SearchBackend,
     TavilySearch,
 )
+from harness_agent.utils.link_check import LinkChecker
 
 
 @dataclass(slots=True)
@@ -61,6 +62,8 @@ class Runtime:
     agent: Agent
     # 爬虫服务。
     crawler: CrawlService
+    # 最终回答链接检查器。
+    link_checker: LinkChecker
     # 存储可能因数据库不可用而降级为 None。
     storage: PageStore | None
 
@@ -69,6 +72,8 @@ class Runtime:
 
         # 先关闭爬虫 Session。
         await self.crawler.close()
+        # 再关闭链接检查 Session。
+        await self.link_checker.close()
         # 再关闭模型 Session。
         await self.adapter.close()
         # 最后关闭数据库。
@@ -117,6 +122,7 @@ def build_runtime(
     settings: Settings,
     *,
     initialize_storage: bool = True,
+    console_level: str = "INFO",
 ) -> Runtime:
     """装配完整 Runtime。
 
@@ -126,7 +132,7 @@ def build_runtime(
     """
 
     # 配置日志系统。
-    configure_logging(settings.log_dir)
+    configure_logging(settings.log_dir, console_level=console_level)
     # 创建模型适配器。
     adapter = _build_adapter(settings)
     # 先解析工具白名单，再自动发现插件。
@@ -160,7 +166,17 @@ def build_runtime(
         respect_robots=settings.crawler_respect_robots,
     )
     # 创建爬虫服务。
-    crawler = CrawlService(crawler_config)
+    crawler = CrawlService(
+        crawler_config,
+        cache_ttl_seconds=settings.crawler_cache_ttl_seconds,
+        cache_size=settings.crawler_cache_size,
+    )
+    link_checker = LinkChecker(
+        timeout_seconds=settings.agent_link_check_timeout_seconds,
+        concurrency=settings.agent_link_check_concurrency,
+        cache_ttl_seconds=settings.agent_link_check_cache_ttl_seconds,
+        cache_size=settings.agent_link_check_cache_size,
+    )
     # 默认不初始化存储。
     storage: PageStore | None = None
     # 按需初始化存储。
@@ -204,6 +220,16 @@ def build_runtime(
         temperature=settings.llm_temperature,
         # 最大输出。
         max_tokens=settings.llm_max_tokens,
+        # 上下文预算。
+        max_context_chars=settings.agent_max_context_chars,
+        # 工具调用预算。
+        max_search_calls=settings.agent_max_search_calls,
+        max_fetch_calls=settings.agent_max_fetch_calls,
+        # 回答后的事实核验。
+        verify_answers=settings.agent_verify_answers,
+        verify_min_chars=settings.agent_verify_min_chars,
+        # 输出前检查链接可用性。
+        verify_links=settings.agent_verify_links,
     )
     # 按配置创建搜索后端；MultiBackendSearch 负责并发调用和结果融合。
     search_backends: list[SearchBackend] = []
@@ -212,6 +238,8 @@ def build_runtime(
             search_backends.append(
                 DuckDuckGoSearch(
                     timeout_seconds=settings.websearch_timeout_seconds,
+                    max_retries=settings.websearch_max_retries,
+                    retry_base_delay_seconds=settings.websearch_retry_base_delay_seconds,
                 )
             )
         elif backend_name == "tavily":
@@ -219,22 +247,38 @@ def build_runtime(
                 TavilySearch(
                     api_key=settings.tavily_api_key,
                     timeout_seconds=settings.websearch_timeout_seconds,
+                    max_retries=settings.websearch_max_retries,
+                    retry_base_delay_seconds=settings.websearch_retry_base_delay_seconds,
                 )
             )
 
     # 工具服务依赖。
     services: dict[str, Any] = {
         # 多后端搜索服务。
-        "websearch": MultiBackendSearch(search_backends),
+        "websearch": MultiBackendSearch(
+            search_backends,
+            cache_ttl_seconds=settings.websearch_cache_ttl_seconds,
+            cache_size=settings.websearch_cache_size,
+            max_per_domain=settings.websearch_max_per_domain,
+        ),
         # 爬虫服务。
         "crawler": crawler,
         # 存储服务。
         "storage": storage,
         # 存储失败是否必须让任务失败。
         "storage_required": settings.storage_required,
+        # 搜索后自动预读的正文配置。
+        "websearch_prefetch_results": settings.websearch_prefetch_results,
+        "websearch_prefetch_timeout_seconds": settings.websearch_prefetch_timeout_seconds,
+        "websearch_prefetch_max_chars": settings.websearch_prefetch_max_chars,
+        # 最终回答的链接可用性检查器。
+        "link_checker": link_checker,
     }
     # 会话管理。
-    sessions = SessionManager()
+    sessions = SessionManager(
+        max_sessions=settings.session_max_count,
+        ttl_seconds=settings.session_ttl_seconds,
+    )
     # tracing 工厂。
     def trace_factory(session_id: str) -> TraceRecorder:
         """为每个会话创建独立 JSONL 记录器。"""
@@ -275,6 +319,7 @@ def build_runtime(
         sessions=sessions,
         agent=agent,
         crawler=crawler,
+        link_checker=link_checker,
         storage=storage,
     )
 
@@ -283,11 +328,16 @@ async def build_runtime_async(
     settings: Settings,
     *,
     initialize_storage: bool = True,
+    console_level: str = "INFO",
 ) -> Runtime:
     """异步装配版本，FastAPI 和 asyncio CLI 应优先使用。"""
 
     # 先复用同步装配中的非存储组件，再单独完成异步存储初始化。
-    runtime = build_runtime(settings, initialize_storage=False)
+    runtime = build_runtime(
+        settings,
+        initialize_storage=False,
+        console_level=console_level,
+    )
     # 按需初始化存储。
     if initialize_storage:
         # 创建具体存储。

@@ -62,6 +62,74 @@ class Settings(BaseModel):
         gt=0,
         le=600,
     )
+    # 发送给模型的历史消息字符预算，超过后按完整对话轮次裁剪最早内容。
+    agent_max_context_chars: int = Field(
+        default=int(_env("AGENT_MAX_CONTEXT_CHARS", "48000")),
+        ge=4000,
+        le=400000,
+    )
+    # 单轮任务最多执行的搜索调用次数。
+    agent_max_search_calls: int = Field(
+        default=int(_env("AGENT_MAX_SEARCH_CALLS", "2")),
+        ge=1,
+        le=5,
+    )
+    # 单轮任务最多执行的网页读取次数。
+    agent_max_fetch_calls: int = Field(
+        default=int(_env("AGENT_MAX_FETCH_CALLS", "2")),
+        ge=0,
+        le=5,
+    )
+    # 是否对工具型回答执行一次事实核验。
+    agent_verify_answers: bool = Field(
+        default=_env_bool("AGENT_VERIFY_ANSWERS", True)
+    )
+    # 短于该长度的回答跳过核验。
+    agent_verify_min_chars: int = Field(
+        default=int(_env("AGENT_VERIFY_MIN_CHARS", "120")),
+        ge=0,
+        le=10000,
+    )
+    # 是否在输出前检查最终回答里的链接。
+    agent_verify_links: bool = Field(
+        default=_env_bool("AGENT_VERIFY_LINKS", True)
+    )
+    # 单个链接的检查超时。
+    agent_link_check_timeout_seconds: float = Field(
+        default=float(_env("AGENT_LINK_CHECK_TIMEOUT_SECONDS", "5")),
+        gt=0,
+        le=30,
+    )
+    # 链接检查并发数。
+    agent_link_check_concurrency: int = Field(
+        default=int(_env("AGENT_LINK_CHECK_CONCURRENCY", "4")),
+        ge=1,
+        le=16,
+    )
+    # 链接检查结果缓存时间。
+    agent_link_check_cache_ttl_seconds: float = Field(
+        default=float(_env("AGENT_LINK_CHECK_CACHE_TTL_SECONDS", "600")),
+        ge=0,
+        le=86400,
+    )
+    # 链接检查缓存条目数。
+    agent_link_check_cache_size: int = Field(
+        default=int(_env("AGENT_LINK_CHECK_CACHE_SIZE", "256")),
+        ge=0,
+        le=10000,
+    )
+    # 内存中最多保留的会话数，超过后淘汰最久未活跃的会话。
+    session_max_count: int = Field(
+        default=int(_env("SESSION_MAX_COUNT", "200")),
+        ge=1,
+        le=10000,
+    )
+    # 会话空闲超时秒数，超时后在下次访问时回收。
+    session_ttl_seconds: float = Field(
+        default=float(_env("SESSION_TTL_SECONDS", "7200")),
+        gt=0,
+        le=604800,
+    )
     # 选择启动时暴露给模型的工具集合。
     tool_preset: str = Field(default=_env("TOOL_PRESET", "research"), min_length=1)
 
@@ -76,6 +144,54 @@ class Settings(BaseModel):
         default=float(_env("WEBSEARCH_TIMEOUT_SECONDS", "15")),
         gt=0,
         le=120,
+    )
+    # 单个搜索后端的最大重试次数。
+    websearch_max_retries: int = Field(
+        default=int(_env("WEBSEARCH_MAX_RETRIES", "2")),
+        ge=0,
+        le=8,
+    )
+    # 搜索重试的基础退避秒数。
+    websearch_retry_base_delay_seconds: float = Field(
+        default=float(_env("WEBSEARCH_RETRY_BASE_DELAY_SECONDS", "0.5")),
+        gt=0,
+        le=30,
+    )
+    # 相同查询的缓存时间，0 表示禁用。
+    websearch_cache_ttl_seconds: float = Field(
+        default=float(_env("WEBSEARCH_CACHE_TTL_SECONDS", "300")),
+        ge=0,
+        le=86400,
+    )
+    # 搜索缓存最多保留的查询数，0 表示禁用。
+    websearch_cache_size: int = Field(
+        default=int(_env("WEBSEARCH_CACHE_SIZE", "128")),
+        ge=0,
+        le=10000,
+    )
+    # 融合结果中同一域名最多保留的条数，避免单一站点占满上下文。
+    websearch_max_per_domain: int = Field(
+        default=int(_env("WEBSEARCH_MAX_PER_DOMAIN", "2")),
+        ge=1,
+        le=10,
+    )
+    # 搜索后自动预读的结果数，0 表示关闭。
+    websearch_prefetch_results: int = Field(
+        default=int(_env("WEBSEARCH_PREFETCH_RESULTS", "2")),
+        ge=0,
+        le=3,
+    )
+    # 单个预读页面的超时。
+    websearch_prefetch_timeout_seconds: float = Field(
+        default=float(_env("WEBSEARCH_PREFETCH_TIMEOUT_SECONDS", "4")),
+        gt=0,
+        le=30,
+    )
+    # 预读页面回填的最大字符数。
+    websearch_prefetch_max_chars: int = Field(
+        default=int(_env("WEBSEARCH_PREFETCH_MAX_CHARS", "3000")),
+        ge=500,
+        le=12000,
     )
 
     # 模型供应商选择。
@@ -179,6 +295,18 @@ class Settings(BaseModel):
     crawler_respect_robots: bool = Field(
         default=_env_bool("CRAWLER_RESPECT_ROBOTS", False)
     )
+    # 已抓取页面的缓存时间，0 表示禁用。
+    crawler_cache_ttl_seconds: float = Field(
+        default=float(_env("CRAWLER_CACHE_TTL_SECONDS", "300")),
+        ge=0,
+        le=86400,
+    )
+    # 页面缓存最多保留的条目数，0 表示禁用。
+    crawler_cache_size: int = Field(
+        default=int(_env("CRAWLER_CACHE_SIZE", "64")),
+        ge=0,
+        le=10000,
+    )
 
     # 存储后端。
     storage_backend: Literal["sqlite", "mysql"] = Field(
@@ -216,6 +344,14 @@ class Settings(BaseModel):
         ge=1,
         le=100,
     )
+    # 并发已满时最多允许排队的任务数，0 表示立即拒绝。
+    api_max_queued_tasks: int = Field(
+        default=int(_env("API_MAX_QUEUED_TASKS", "16")),
+        ge=0,
+        le=1000,
+    )
+    # 可选的 API Bearer Token；为空时不启用鉴权。
+    api_auth_token: str = Field(default=_env("API_AUTH_TOKEN", ""))
 
     @field_validator("llm_provider")
     @classmethod
@@ -268,6 +404,11 @@ class Settings(BaseModel):
     @field_validator("tavily_api_key")
     @classmethod
     def normalize_tavily_api_key(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("api_auth_token")
+    @classmethod
+    def normalize_api_auth_token(cls, value: str) -> str:
         return value.strip()
 
     @model_validator(mode="after")
