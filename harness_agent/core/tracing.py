@@ -26,7 +26,12 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="milliseconds")
 
 
-def configure_logging(log_dir: str | Any, *, console_level: str = "INFO") -> None:
+def configure_logging(
+    log_dir: str | Any,
+    *,
+    console_level: str = "INFO",
+    redact_values: tuple[str, ...] = (),
+) -> None:
     """配置 loguru 的控制台和滚动文件日志。"""
 
     # 将任意路径对象转换成字符串，兼容 pathlib.Path。
@@ -38,11 +43,23 @@ def configure_logging(log_dir: str | Any, *, console_level: str = "INFO") -> Non
     directory.mkdir(parents=True, exist_ok=True)
     # 移除 loguru 默认 handler，避免重复输出。
     logger.remove()
+
+    def redact_record(record: dict[str, Any]) -> bool:
+        """遮蔽显式提供的凭据，并避免异常 traceback 暴露它们。"""
+
+        for value in redact_values:
+            if value:
+                record["message"] = record["message"].replace(value, "***REDACTED***")
+        if redact_values and record["exception"] is not None:
+            record["exception"] = None
+        return True
+
     # 控制台日志保留时间、级别和消息，便于开发时观察。
     logger.add(
         # sys.stderr 是标准错误流，不会污染 CLI 的标准输出结果。
         sink=lambda message: print(message, end=""),
         level=console_level,
+        filter=redact_record if redact_values else None,
         colorize=True,
         format="<green>{time:HH:mm:ss}</green> | <level>{level: <8}</level> | {message}",
     )
@@ -51,6 +68,7 @@ def configure_logging(log_dir: str | Any, *, console_level: str = "INFO") -> Non
         # 文件 sink 使用 str，loguru 会自动创建目录。
         str(directory / "app.log"),
         level="DEBUG",
+        filter=redact_record if redact_values else None,
         rotation="00:00",
         retention="14 days",
         encoding="utf-8",
@@ -91,7 +109,13 @@ def _redact(value: Any, *, key: str = "") -> Any:
 class TraceRecorder:
     """单次任务级别的 JSONL tracing 记录器。"""
 
-    def __init__(self, log_dir: str | Any, session_id: str) -> None:
+    def __init__(
+        self,
+        log_dir: str | Any,
+        session_id: str,
+        *,
+        redact_values: tuple[str, ...] = (),
+    ) -> None:
         """创建记录器并确定本次任务日志文件。"""
 
         # 延迟导入 Path，模块顶层保持最小依赖。
@@ -107,6 +131,7 @@ class TraceRecorder:
         self._path = self._run_dir / f"{safe_session_id}.jsonl"
         # 文件写入锁保证同一任务的多个协程不会交错写半行。
         self._lock = asyncio.Lock()
+        self._redact_values = tuple(value for value in redact_values if value)
         # 续写对话 tracing 时，从已有文件末尾继续编号。
         if self._path.exists():
             with self._path.open(encoding="utf-8") as trace_file:
@@ -145,7 +170,10 @@ class TraceRecorder:
             # 以追加模式打开文件，每次写完整一行。
             with self._path.open("a", encoding="utf-8") as file:
                 # ensure_ascii=False 保留中文；default=str 兜底日期等对象。
-                file.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+                serialized = json.dumps(record, ensure_ascii=False, default=str)
+                for value in self._redact_values:
+                    serialized = serialized.replace(value, "***REDACTED***")
+                file.write(serialized + "\n")
 
     async def exception(self, exc: BaseException, **context: Any) -> None:
         """记录异常类型、消息和诊断上下文。"""

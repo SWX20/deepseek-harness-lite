@@ -1,10 +1,16 @@
 """Agent 使用的多后端网页搜索工具插件。"""
 
 import asyncio
+import re
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from loguru import logger
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
-from harness_agent.core.exceptions import WebSearchError
+from harness_agent.core.exceptions import (
+    CrawlAntiBotError,
+    CrawlForbiddenError,
+    WebSearchError,
+)
 from harness_agent.core.registry import ToolContext, tool
 from harness_agent.core.schemas import ToolResult
 from harness_agent.tools.websearch import SearchTimeRange
@@ -25,7 +31,7 @@ class WebSearchArgs(BaseModel):
         ),
     )
     max_results: int = Field(
-        default=8,
+        default=6,
         ge=1,
         le=10,
         description="合并后最多返回的结果数",
@@ -43,6 +49,41 @@ class WebSearchArgs(BaseModel):
             raise ValueError("搜索关键词不能为空")
         return query
 
+    @field_validator("additional_queries", mode="before")
+    @classmethod
+    def sanitize_additional_queries(
+        cls,
+        value: object,
+        info: ValidationInfo,
+    ) -> object:
+        """在进入严格校验前清理空串、与主查询和彼此去重并截取前两条，减少模型参数误触错。"""
+
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            return value
+        cleaned_list: list[str] = []
+        seen: set[str] = set()
+        main_query = info.data.get("query")
+        if isinstance(main_query, str) and main_query.strip():
+            seen.add(" ".join(main_query.split()).casefold())
+        for item in value:
+            if not isinstance(item, str):
+                cleaned_list.append(item)
+                continue
+            text = item.strip()[:400]
+            if not text:
+                continue
+            key = " ".join(text.split()).casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            cleaned_list.append(text)
+        if len(cleaned_list) > 2:
+            logger.debug("additional_queries 超过 2 条，已自动截取前 2 条")
+            cleaned_list = cleaned_list[:2]
+        return cleaned_list
+
     @field_validator("additional_queries")
     @classmethod
     def normalize_additional_queries(cls, values: list[str]) -> list[str]:
@@ -52,6 +93,78 @@ class WebSearchArgs(BaseModel):
         if any(len(query) > 400 for query in queries):
             raise ValueError("补充搜索关键词不能超过 400 个字符")
         return queries
+
+
+_IMAGE_TAG_RE = re.compile(r"!\[[^\]]*\]\([^)]+\)")
+_IMAGE_PLACEHOLDER_RE = re.compile(r"\bImage\s+\d+(?::\s*[^|\n]{0,30})?", re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r"</?(?:span|div|p|br|a|strong|em|b|i|img)\b[^>]*>", re.IGNORECASE)
+_PORTAL_HEADER_NOISE_RE = re.compile(
+    r"(?:网页新闻贴吧.*?|百度首页.*?)(?:立即前往|进入词条)"
+)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？.!?\n])\s+")
+_PURE_MD_LINK_RE = re.compile(r"\[[^\]]*\]\([^)]+\)")
+
+
+def _clean_search_snippet(raw_snippet: str, max_chars: int = 1200) -> str:
+    """清理图片、残留 HTML、门户导航噪音并按切片/长句去重，同时保留多切片核心信息。"""
+
+    if not raw_snippet:
+        return "（无摘要）"
+    cleaned = _IMAGE_TAG_RE.sub("", raw_snippet)
+    cleaned = _IMAGE_PLACEHOLDER_RE.sub("", cleaned)
+    cleaned = _HTML_TAG_RE.sub(" ", cleaned)
+    cleaned = " ".join(cleaned.split())
+    if "百度首页" in cleaned and ("立即前往" in cleaned or "进入词条" in cleaned):
+        cleaned = _PORTAL_HEADER_NOISE_RE.sub("", cleaned, count=1).strip()
+    if not cleaned:
+        return "（无摘要）"
+
+    raw_chunks = [chunk.strip() for chunk in cleaned.split("[...]") if chunk.strip()]
+    deduped_chunks: list[str] = []
+    seen_chunks: set[str] = set()
+    seen_long_sentences: set[str] = set()
+    for chunk in raw_chunks:
+        chunk_key = chunk.casefold()
+        if chunk_key in seen_chunks:
+            continue
+        seen_chunks.add(chunk_key)
+        sentences = _SENTENCE_SPLIT_RE.split(chunk)
+        kept_sentences: list[str] = []
+        for sentence in sentences:
+            s_clean = sentence.strip()
+            if not s_clean:
+                continue
+            s_key = s_clean.casefold()
+            if len(s_clean) >= 50:
+                if s_key in seen_long_sentences:
+                    continue
+                seen_long_sentences.add(s_key)
+            kept_sentences.append(s_clean)
+        rebuilt = " ".join(kept_sentences).strip()
+        if rebuilt:
+            deduped_chunks.append(rebuilt)
+
+    joined = " [...] ".join(deduped_chunks) if deduped_chunks else cleaned
+    return joined[:max_chars] if joined else "（无摘要）"
+
+
+def _looks_like_nav_page(markdown: str) -> bool:
+    """识别以导航链接为主、正文极稀薄的门户页，避免占用预读预算。"""
+
+    lines = [line.strip() for line in markdown.splitlines() if line.strip()]
+    if not lines:
+        return True
+    nav_lines = 0
+    plain_chars = 0
+    for line in lines:
+        without_links = _PURE_MD_LINK_RE.sub("", line)
+        residual = re.sub(r"[\s|*•·\-_/\\[\]()#]+", "", without_links)
+        plain_chars += len(residual)
+        if _PURE_MD_LINK_RE.search(line) and len(residual) < 12:
+            nav_lines += 1
+    if len(lines) >= 4 and (nav_lines / len(lines)) >= 0.55:
+        return True
+    return nav_lines > 0 and plain_chars < 120
 
 
 @tool(
@@ -107,11 +220,20 @@ async def websearch(args: WebSearchArgs, context: ToolContext) -> ToolResult:
         context.services.get("websearch_prefetch_timeout_seconds", 8)
     )
     prefetch_max_chars = int(
-        context.services.get("websearch_prefetch_max_chars", 3000)
+        context.services.get("websearch_prefetch_max_chars", 2000)
     )
     crawler = context.services.get("crawler")
+    url_extractor = context.services.get("url_extractor")
+    runner_attachments = set(context.services.get("runner_attachment_urls") or ())
     prefetched: list[dict[str, object]] = []
+    direct_blocked_urls: set[str] = set()
     if response.results and prefetch_limit > 0 and crawler is not None:
+        candidates = [
+            item
+            for item in response.results[: min(len(response.results), prefetch_limit + 2)]
+            if item.url not in runner_attachments
+        ]
+
         async def read_page(result):
             try:
                 page = await asyncio.wait_for(
@@ -122,36 +244,102 @@ async def websearch(args: WebSearchArgs, context: ToolContext) -> ToolResult:
                     ),
                     timeout=prefetch_timeout,
                 )
+                if _looks_like_nav_page(page.markdown):
+                    logger.debug("跳过纯导航链接预读页面 url={}", result.url)
+                    return None
                 return {
                     "title": page.title or result.title,
                     "url": page.final_url or result.url,
+                    "requested_url": result.url,
                     "status_code": page.status_code,
                     "markdown": page.markdown,
                     "truncated": page.truncated,
                 }
+            except (CrawlForbiddenError, CrawlAntiBotError):
+                # 记录直连受限页面，后续按需提示或回退提取。
+                direct_blocked_urls.add(result.url)
+                return None
             except Exception:
                 # 预读是增强项，失败时保留搜索摘要即可。
                 return None
 
-        pages = await asyncio.gather(
-            *(read_page(result) for result in response.results[:prefetch_limit])
-        )
-        prefetched = [page for page in pages if page]
+        initial_batch = candidates[:prefetch_limit]
+        if initial_batch:
+            pages = await asyncio.gather(*(read_page(result) for result in initial_batch))
+            prefetched = [page for page in pages if page]
+
+        # 若前几条直连失败，顺延补读后续候选，确保尽可能拿到目标篇数的正文。
+        for candidate in candidates[prefetch_limit:]:
+            if len(prefetched) >= prefetch_limit:
+                break
+            page = await read_page(candidate)
+            if page is not None:
+                prefetched.append(page)
+
+        # 全部候选直连均无正文且首条搜索摘要较短时，尝试用 Tavily Extract 兜底提取首条非附件结果；若高级搜索已返回充实摘要则跳过以节省额度与耗时。
+        if (
+            not prefetched
+            and url_extractor is not None
+            and candidates
+            and len((candidates[0].snippet or "").strip()) < 500
+        ):
+            fallback_target = candidates[0]
+            try:
+                validate_url = getattr(crawler, "validate_url", None)
+                if callable(validate_url):
+                    await validate_url(fallback_target.url)
+                extracted = await asyncio.wait_for(
+                    url_extractor.extract(
+                        fallback_target.url,
+                        max_chars=prefetch_max_chars,
+                    ),
+                    timeout=prefetch_timeout,
+                )
+                if extracted and extracted.get("markdown"):
+                    prefetched.append(
+                        {
+                            "title": extracted.get("title") or fallback_target.title,
+                            "url": extracted.get("url") or fallback_target.url,
+                            "requested_url": fallback_target.url,
+                            "status_code": 200,
+                            "markdown": extracted["markdown"],
+                            "truncated": bool(extracted.get("truncated", False)),
+                        }
+                    )
+            except Exception:
+                pass
     time_range_label = {
         "day": "近一天",
         "week": "近一周",
         "month": "近一个月",
         "year": "近一年",
     }.get(args.time_range)
+    prefetched_urls = {
+        str(page.get("url") or "") for page in prefetched
+    } | {str(page.get("requested_url") or "") for page in prefetched}
     if response.results:
         formatted_results = []
         for index, result in enumerate(response.results, start=1):
-            snippet = result.snippet or "（无摘要）"
+            snippet_budget = 1200 if index <= 5 else 750
+            snippet = _clean_search_snippet(result.snippet or "", max_chars=snippet_budget)
             source_names = "、".join(result.sources) or "未知"
+            published_line = (
+                f"\n   发布日期：{result.published_date}"
+                if result.published_date
+                else ""
+            )
+            blocked_note = (
+                "（直连受限）"
+                if result.url in direct_blocked_urls
+                and result.url not in prefetched_urls
+                and url_extractor is None
+                else ""
+            )
             formatted_results.append(
                 f"{index}. {result.title}\n"
-                f"   摘要：{snippet[:600]}\n"
-                f"   来源：{result.url}（搜索后端：{source_names}）"
+                f"   摘要：{snippet}"
+                f"{published_line}\n"
+                f"   来源：{result.url}（搜索后端：{source_names}）{blocked_note}"
             )
         content = (
             f"搜索关键词：{'；'.join(response.searched_queries)}\n"

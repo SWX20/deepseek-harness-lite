@@ -9,16 +9,17 @@ from types import SimpleNamespace
 from aiohttp import web
 
 from harness_agent.core.agent import Agent, AgentConfig
-from harness_agent.core.exceptions import WebSearchError
+from harness_agent.core.exceptions import CrawlForbiddenError, WebSearchError
 from harness_agent.core.presets import get_tool_preset
 from harness_agent.core.registry import ToolContext, ToolRegistry
 from harness_agent.core.schemas import ModelResponse, ToolCall
 from harness_agent.core.session import SessionManager
 from harness_agent.core.tracing import TraceRecorder
-from harness_agent.tools.websearch_tool import WebSearchArgs, websearch
+from harness_agent.tools.websearch_tool import WebSearchArgs, _clean_search_snippet, websearch
 from harness_agent.tools.websearch import (
     DuckDuckGoSearch,
     MultiBackendSearch,
+    TavilyExtractor,
     TavilySearch,
     WebSearchResult,
     parse_duckduckgo_html,
@@ -51,6 +52,8 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         app.router.add_post("/html/flaky/", self.flaky_handler)
         app.router.add_post("/html/missing/", self.missing_handler)
         app.router.add_post("/api/search", self.tavily_handler)
+        app.router.add_post("/api/extract", self.tavily_extract_handler)
+        self.extract_calls = 0
         self.runner = web.AppRunner(app)
         await self.runner.setup()
         site = web.TCPSite(self.runner, "127.0.0.1", 0)
@@ -76,12 +79,31 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
                         "title": "Tavily Article",
                         "url": "https://example.com/article?utm_source=tavily",
                         "content": "A useful Tavily result.",
+                        "published_date": "2026-12-01",
                     },
                     {
                         "title": "Invalid URL",
                         "url": "javascript:alert(1)",
                         "content": "Must be filtered.",
                     },
+                ]
+            }
+        )
+
+    async def tavily_extract_handler(self, request: web.Request) -> web.Response:
+        """模拟 Tavily Extract 接口返回。"""
+
+        self.extract_calls += 1
+        payload = await request.json()
+        urls = payload.get("urls") or []
+        return web.json_response(
+            {
+                "results": [
+                    {
+                        "url": urls[0],
+                        "title": "Extracted Article",
+                        "raw_content": "这是通过提取接口获得的完整正文内容。",
+                    }
                 ]
             }
         )
@@ -611,6 +633,382 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("https://example.com/article", adapter.requests[1].messages[-1].content or "")
         self.assertIn("websearch", [spec.name for spec in adapter.requests[0].tools])
         self.assertIn("web_fetch", [spec.name for spec in adapter.requests[0].tools])
+
+    def test_websearch_args_truncates_extra_additional_queries(self) -> None:
+        """模型传入超过 2 条补充查询时应去重并自动保留前 2 条，避免触发参数错误。"""
+
+        args = WebSearchArgs(
+            query="主查询",
+            additional_queries=[" ", "主查询", "角度一", "角度二", "角度三"],
+        )
+        self.assertEqual(args.additional_queries, ["角度一", "角度二"])
+
+    async def test_tavily_search_parses_published_date_and_extractor_caches(self) -> None:
+        """TavilySearch 应保留发布日期，且 TavilyExtractor 应支持正文提取与缓存。"""
+
+        search_service = TavilySearch(
+            api_key="test-key",
+            endpoint=self.endpoint.replace("/html/", "/api/search"),
+            timeout_seconds=2,
+        )
+        results = await search_service.search("published date query", limit=3)
+        self.assertEqual(results[0].published_date, "2026-12-01")
+
+        extractor = TavilyExtractor(
+            api_key="test-key",
+            endpoint=self.endpoint.replace("/html/", "/api/extract"),
+            timeout_seconds=2,
+            cache_ttl_seconds=60,
+        )
+        first = await extractor.extract("https://example.org/doc", max_chars=200)
+        second = await extractor.extract("https://example.org/doc", max_chars=200)
+
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        self.assertFalse(first["cached"])
+        self.assertTrue(second["cached"])
+        self.assertEqual(self.extract_calls, 1)
+        self.assertIn("完整正文内容", first["markdown"])
+
+    async def test_websearch_prefetch_falls_back_to_second_result_when_first_fails(self) -> None:
+        """首条搜索结果直连失败时，预读应顺延读取下一条可用候选。"""
+
+        class StaticBackend:
+            name = "test"
+
+            async def search(self, query, *, limit=5, time_range=None):
+                return [
+                    WebSearchResult(
+                        title="Blocked result",
+                        url="https://example.com/blocked",
+                        snippet="first summary",
+                        sources=[self.name],
+                    ),
+                    WebSearchResult(
+                        title="Backup result",
+                        url="https://example.com/backup",
+                        snippet="second summary",
+                        sources=[self.name],
+                    ),
+                ]
+
+        class PartialCrawler:
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+
+            async def crawl(self, url, *, max_chars=None, max_retries_override=None):
+                self.calls.append(url)
+                if url.endswith("/blocked"):
+                    raise CrawlForbiddenError("目标网站拒绝访问（403）")
+                return SimpleNamespace(
+                    title="Backup page",
+                    final_url=url,
+                    status_code=200,
+                    markdown="这是顺延预读到的正文内容。",
+                    truncated=False,
+                    cached=False,
+                    requested_url=url,
+                    elapsed_ms=1,
+                )
+
+        crawler = PartialCrawler()
+        result = await websearch(
+            WebSearchArgs(query="prefetch fallback"),
+            ToolContext(
+                session_id="prefetch-fallback-test",
+                tracer=None,
+                services={
+                    "websearch": MultiBackendSearch([StaticBackend()]),
+                    "crawler": crawler,
+                    "websearch_prefetch_results": 1,
+                    "websearch_prefetch_timeout_seconds": 1,
+                    "websearch_prefetch_max_chars": 500,
+                },
+            ),
+        )
+
+        self.assertEqual(
+            crawler.calls,
+            ["https://example.com/blocked", "https://example.com/backup"],
+        )
+        self.assertIn("这是顺延预读到的正文内容", result.content)
+        self.assertIn("（直连受限）", result.content)
+        self.assertEqual(len(result.structured_data["prefetched_pages"]), 1)
+
+    async def test_tavily_search_uses_advanced_depth_and_extractor_filters_invalid_pages(
+        self,
+    ) -> None:
+        """Tavily 默认应使用 advanced 切片检索，且提取器应过滤导航噪音与错误页。"""
+
+        search_service = TavilySearch(
+            api_key="test-key",
+            endpoint=self.endpoint.replace("/html/", "/api/search"),
+            timeout_seconds=2,
+        )
+        await search_service.search("advanced query", limit=4)
+        self.assertEqual(self.received_tavily_payload["search_depth"], "advanced")
+        self.assertEqual(self.received_tavily_payload["chunks_per_source"], 3)
+
+        noisy_app = web.Application()
+
+        async def mock_extract(request: web.Request) -> web.Response:
+            payload = await request.json()
+            target_url = payload["urls"][0]
+            if target_url.endswith("/404"):
+                return web.json_response(
+                    {
+                        "results": [
+                            {
+                                "url": target_url,
+                                "title": "Page Not Found - NASA",
+                                "raw_content": "![Logo](https://example.org/logo.png)\nSorry, page not found.",
+                            }
+                        ]
+                    }
+                )
+            return web.json_response(
+                {
+                    "results": [
+                        {
+                            "url": target_url,
+                            "title": "有效页面",
+                            "raw_content": (
+                                "[网页](https://a.com)[新闻](https://b.com)[贴吧](https://c.com)[百科](https://d.com)\n"
+                                "![配图](https://example.org/pic.png)\n\n"
+                                "这里是干净的核心正文信息。"
+                            ),
+                        }
+                    ]
+                }
+            )
+
+        noisy_app.router.add_post("/api/extract", mock_extract)
+        runner = web.AppRunner(noisy_app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+        try:
+            extractor = TavilyExtractor(
+                api_key="test-key",
+                endpoint=f"http://127.0.0.1:{port}/api/extract",
+                timeout_seconds=2,
+            )
+            invalid = await extractor.extract("https://example.org/404")
+            valid = await extractor.extract("https://example.org/article")
+        finally:
+            await runner.cleanup()
+
+        self.assertIsNone(invalid)
+        self.assertIsNotNone(valid)
+        self.assertNotIn("[网页]", valid["markdown"])
+        self.assertNotIn("![配图]", valid["markdown"])
+        self.assertEqual(valid["markdown"], "这里是干净的核心正文信息。")
+
+    def test_websearch_args_allows_up_to_ten_results_with_default_six(self) -> None:
+        """默认返回 6 条结果，同时允许模型按需请求最多 10 条以保留长尾来源。"""
+
+        self.assertEqual(WebSearchArgs(query="默认条数").max_results, 6)
+        self.assertEqual(WebSearchArgs(query="高召回测试", max_results=10).max_results, 10)
+
+    async def test_multi_backend_oversamples_to_resist_single_domain_crowding(self) -> None:
+        """单域名结果较多时，融合检索应过采样并用异源结果填满请求的条数。"""
+
+        class CrowdedBackend:
+            name = "test"
+
+            def __init__(self) -> None:
+                self.requested_limits: list[int] = []
+
+            async def search(self, query, *, limit=5, time_range=None):
+                self.requested_limits.append(limit)
+                results = [
+                    WebSearchResult(
+                        title=f"X Post {index}",
+                        url=f"https://x.com/post/{index}",
+                        snippet=f"post {index}",
+                        sources=[self.name],
+                    )
+                    for index in range(1, 6)
+                ] + [
+                    WebSearchResult(
+                        title=f"Source {index}",
+                        url=f"https://source{index}.example.org/doc",
+                        snippet=f"source {index}",
+                        sources=[self.name],
+                    )
+                    for index in range(1, 6)
+                ]
+                return results[:limit]
+
+        backend = CrowdedBackend()
+        service = MultiBackendSearch([backend], max_per_domain=2)
+        response = await service.search("oversample", limit=6)
+
+        self.assertGreater(backend.requested_limits[0], 6)
+        self.assertEqual(len(response.results), 6)
+        x_count = sum("x.com" in item.url for item in response.results)
+        self.assertEqual(x_count, 2)
+
+    def test_clean_search_snippet_preserves_multichunk_and_dedups(self) -> None:
+        """搜索摘要应清洗图片标记并去重重复句子，同时在 1500 字符内保留后半切片表格。"""
+
+        long_sentence = "这是一段超过五十个字符的重复导语信息，用来验证去重逻辑不会破坏后续关键数字。"
+        tail = "非IFRS经调整净亏损加回项目：上市开支 5,733 千美元。"
+        raw = (
+            f"![图](https://example.com/a.png) Image 1: 封面 {long_sentence} "
+            f"[...] {long_sentence} {tail} "
+            f"[...] {'背景补充说明' * 40}"
+        )
+        cleaned = _clean_search_snippet(raw, max_chars=1500)
+        self.assertNotIn("Image 1", cleaned)
+        self.assertNotIn("![图]", cleaned)
+        self.assertEqual(cleaned.count("超过五十个字符的重复导语信息"), 1)
+        self.assertIn("5,733 千美元", cleaned)
+
+    async def test_tavily_extractor_reuses_cache_with_different_focus(self) -> None:
+        """缓存命中整页正文后，按新焦点截取不得重复发起外部 HTTP 提取请求。"""
+
+        long_app = web.Application()
+        calls = 0
+
+        async def handler(request: web.Request) -> web.Response:
+            nonlocal calls
+            calls += 1
+            payload = await request.json()
+            filler = "\n\n".join(f"第 {i} 段财报常规披露文字内容。" for i in range(1, 60))
+            return web.json_response(
+                {
+                    "results": [
+                        {
+                            "url": payload["urls"][0],
+                            "title": "长财报正文",
+                            "raw_content": (
+                                "单位：千美元\n\n"
+                                f"{filler}\n\n"
+                                "重点附注：上市开支为 5,733 千美元。\n\n"
+                                "另一附注：研发开支为 296,870 千美元。"
+                            ),
+                        }
+                    ]
+                }
+            )
+
+        long_app.router.add_post("/api/extract", handler)
+        runner = web.AppRunner(long_app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+        try:
+            extractor = TavilyExtractor(
+                api_key="test-key",
+                endpoint=f"http://127.0.0.1:{port}/api/extract",
+                timeout_seconds=2,
+                cache_ttl_seconds=60,
+            )
+            first = await extractor.extract(
+                "https://example.org/report",
+                max_chars=900,
+                focus="研发开支",
+            )
+            second = await extractor.extract(
+                "https://example.org/report",
+                max_chars=900,
+                focus="上市开支",
+            )
+        finally:
+            await runner.cleanup()
+
+        self.assertEqual(calls, 1)
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        self.assertFalse(first["cached"])
+        self.assertTrue(second["cached"])
+        self.assertIn("296,870 千美元", first["markdown"])
+        self.assertIn("5,733 千美元", second["markdown"])
+
+    def test_clean_search_snippet_strips_baike_portal_header_and_html(self) -> None:
+        """摘要清洗应剥离百度百科头部导航与残留 HTML 标签，保留人物正文。"""
+
+        raw = (
+            "# 人物词条 网页新闻贴吧知道网盘图片视频地图文库资讯采购百科 百度首页 登录 注册 "
+            "播报 编辑讨论收藏 赞 立即前往 <span>关键人物简介，留美八年。</span>"
+        )
+        cleaned = _clean_search_snippet(raw, max_chars=1200)
+        self.assertNotIn("百度首页", cleaned)
+        self.assertNotIn("<span>", cleaned)
+        self.assertIn("关键人物简介，留美八年。", cleaned)
+
+    async def test_websearch_prefetch_skips_nav_only_page_and_reads_next(self) -> None:
+        """预读若遇到纯导航链接页，应自动跳过并顺延读取下一条有效正文页。"""
+
+        class StaticBackend:
+            name = "test"
+
+            async def search(self, query, *, limit=5, time_range=None):
+                return [
+                    WebSearchResult(
+                        title="Nav page",
+                        url="https://example.com/nav",
+                        snippet="nav",
+                        sources=[self.name],
+                    ),
+                    WebSearchResult(
+                        title="Article page",
+                        url="https://example.com/article",
+                        snippet="article",
+                        sources=[self.name],
+                    ),
+                ]
+
+        class NavThenArticleCrawler:
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+
+            async def crawl(self, url, *, max_chars=None, max_retries_override=None):
+                self.calls.append(url)
+                if url.endswith("/nav"):
+                    markdown = "\n".join(
+                        f"[导航{i}](https://example.com/n{i})" for i in range(1, 8)
+                    )
+                else:
+                    markdown = "这是拥有完整段落文本的正文页面，包含足够的实证内容供模型研判与核对来源。" * 5
+                return SimpleNamespace(
+                    title="Page",
+                    final_url=url,
+                    status_code=200,
+                    markdown=markdown,
+                    truncated=False,
+                    cached=False,
+                    requested_url=url,
+                    elapsed_ms=1,
+                )
+
+        crawler = NavThenArticleCrawler()
+        result = await websearch(
+            WebSearchArgs(query="skip nav prefetch"),
+            ToolContext(
+                session_id="skip-nav-test",
+                tracer=None,
+                services={
+                    "websearch": MultiBackendSearch([StaticBackend()]),
+                    "crawler": crawler,
+                    "websearch_prefetch_results": 1,
+                    "websearch_prefetch_timeout_seconds": 1,
+                    "websearch_prefetch_max_chars": 1000,
+                },
+            ),
+        )
+
+        self.assertEqual(
+            crawler.calls,
+            ["https://example.com/nav", "https://example.com/article"],
+        )
+        self.assertEqual(
+            result.structured_data["prefetched_pages"][0]["url"],
+            "https://example.com/article",
+        )
 
 
 if __name__ == "__main__":

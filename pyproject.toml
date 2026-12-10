@@ -27,9 +27,10 @@ dependencies = [
     "loguru>=0.7,<1",
 ]
 
-# Install a short command for the interactive DSH-style terminal agent.
+# 分别注册非交互式 Runner 入口命令与交互式终端命令。
 [project.scripts]
-dsh = "harness_agent.entry.tui:main"
+dsh = "harness_agent.entry.runner:main"
+dsh-tui = "harness_agent.entry.tui:main"
 
 # optional-dependencies 中的依赖不会影响核心离线测试。
 [project.optional-dependencies]

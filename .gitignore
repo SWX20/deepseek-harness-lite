@@ -15,7 +15,7 @@ venv/
 .env.*
 !.env.example
 
-# 运行时数据、日志、SQLite 数据库和构建产物不提交。
+# 运行时数据、日志、SQLite 数据库、评测二进制与轨迹产物不提交。
 logs/*
 !logs/.gitkeep
 data/*
@@ -23,10 +23,12 @@ data/*
 dist/
 build/
 *.egg-info/
+harness-bench
+harness-bench.exe
+trace-*.jsonl
 
 # 编辑器与操作系统临时文件。
 .idea/
 .vscode/
 .DS_Store
 Thumbs.db
-

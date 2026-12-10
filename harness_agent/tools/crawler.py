@@ -8,6 +8,8 @@
 import asyncio
 # hashlib 用于生成 URL 和正文指纹。
 import hashlib
+# importlib.util 用于检测当前虚拟环境是否安装了 brotli 解压库。
+import importlib.util
 # random 用于随机选择 User-Agent 和重试抖动。
 import random
 # re 用于从 HTML meta 中识别编码。
@@ -44,7 +46,11 @@ from harness_agent.core.exceptions import (
 # 复用重试策略。
 from harness_agent.utils.retry import RetryPolicy
 # HTML 转 Markdown。
-from harness_agent.utils.html_extract import ExtractedContent, html_to_markdown
+from harness_agent.utils.html_extract import (
+    ExtractedContent,
+    extract_focused_markdown,
+    html_to_markdown,
+)
 # URL 规范化、安全校验和重定向解析。
 from harness_agent.utils.url_guard import (
     URLSafetyValidator,
@@ -53,17 +59,22 @@ from harness_agent.utils.url_guard import (
 )
 
 
-# User-Agent 轮换池。真实运营时应使用可识别的自定义 UA 并遵守站点条款。
+# User-Agent 轮换池：统一使用标准桌面浏览器标识，避免畸形指纹触发 WAF 或跳转移动端简版页面。
 USER_AGENTS = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Firefox/127.0",
-    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 "
-    "(KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
 )
+
+# 仅在安装了 brotli/brotlicffi 解码库时声明 br，避免 aiohttp 解码失败抛出 ContentEncodingError。
+_SUPPORTS_BROTLI = bool(
+    importlib.util.find_spec("brotli") or importlib.util.find_spec("brotlicffi")
+)
+_ACCEPT_ENCODING = "gzip, deflate, br" if _SUPPORTS_BROTLI else "gzip, deflate"
 
 
 class CrawlerConfig(BaseModel):
@@ -317,13 +328,20 @@ class CrawlService:
             "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5",
             # 中文站点优先中文，同时兼容英文。
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.7",
-            # 常见压缩格式由 aiohttp 自动解压。
-            "Accept-Encoding": "gzip, deflate, br",
+            # 根据环境解码能力动态声明压缩格式，避免无 brotli 时请求失败。
+            "Accept-Encoding": _ACCEPT_ENCODING,
             # keep-alive 复用连接。
             "Connection": "keep-alive",
             # 明确拒绝旧版追踪头。
             "DNT": "1",
         }
+
+    async def validate_url(self, raw_url: str) -> str:
+        """规范化 URL 并执行 SSRF 安全校验，供外部提取回退前调用。"""
+
+        normalized = normalize_url(raw_url)
+        await self._url_validator.validate(normalized)
+        return normalized
 
     async def crawl(
         self,
@@ -331,6 +349,7 @@ class CrawlService:
         *,
         max_chars: int | None = None,
         max_retries_override: int | None = None,
+        focus: str | None = None,
     ) -> CrawlPage:
         """抓取并清洗一个页面。"""
 
@@ -341,7 +360,8 @@ class CrawlService:
             self.config.max_chars,
             max_chars or self.config.max_chars,
         )
-        cache_key = f"{requested_url}|{effective_max_chars}"
+        normalized_focus = (focus or "").strip()
+        cache_key = f"{requested_url}|{effective_max_chars}|{normalized_focus}"
         if self.cache_ttl_seconds > 0 and self.cache_size > 0:
             cached = self._page_cache.get(cache_key)
             if cached is not None:
@@ -361,42 +381,72 @@ class CrawlService:
                     max_retries_override=max_retries_override,
                 )
             )
-        # 只处理文本内容。
-        if content_type and not any(
-            allowed in content_type.lower()
-            for allowed in ("text/html", "application/xhtml+xml", "text/plain")
-        ):
-            # 二进制内容交给未来 PDF/图片工具。
+        lowered_type = content_type.lower()
+        is_html_content = any(
+            allowed in lowered_type
+            for allowed in ("text/html", "application/xhtml+xml", "application/xml", "text/xml")
+        )
+        is_plain_or_json = any(
+            allowed in lowered_type
+            for allowed in ("text/plain", "text/markdown", "application/json")
+        )
+        # 只处理文本、HTML 或公开 JSON 接口，其余二进制内容交由回退或拒绝。
+        if content_type and not (is_html_content or is_plain_or_json):
             raise CrawlUnsupportedContentError(
                 "目标 URL 返回了不支持的 Content-Type",
                 details={"url": final_url, "content_type": content_type},
             )
         # 解码 bytes。
-        html = self._decode_body(body, content_type)
-        # 提取正文。
-        extracted = html_to_markdown(
-            html,
-            base_url=final_url,
-            max_chars=effective_max_chars,
-        )
-        # 正文过短且命中验证码特征时判定为反爬。
-        if self._looks_like_anti_bot(extracted):
-            # 抛出可识别的反爬异常。
-            raise CrawlAntiBotError(
-                "页面疑似验证码或 JavaScript 访问挑战",
-                details={"url": final_url, "status_code": status_code},
+        decoded_text = self._decode_body(body, content_type)
+        if is_plain_or_json and not is_html_content:
+            stripped = decoded_text.strip()
+            if not stripped:
+                raise CrawlError(
+                    "页面未提取到有效正文",
+                    details={
+                        "url": final_url,
+                        "status_code": status_code,
+                        "content_type": content_type,
+                    },
+                )
+            focused_text, truncated = extract_focused_markdown(
+                stripped,
+                normalized_focus or None,
+                effective_max_chars,
             )
-        # 正文为空说明页面可能是纯脚本应用，返回明确错误。
-        if extracted.raw_text_length < 10 and "text/plain" not in content_type.lower():
-            # 空正文不应写入数据库。
-            raise CrawlError(
-                "页面未提取到有效正文",
-                details={
-                    "url": final_url,
-                    "status_code": status_code,
-                    "content_type": content_type,
-                },
+            extracted = ExtractedContent(
+                title="",
+                description="",
+                markdown=focused_text,
+                raw_text_length=len(stripped),
+                truncated=truncated,
             )
+        else:
+            # 提取 HTML 正文。
+            extracted = html_to_markdown(
+                decoded_text,
+                base_url=final_url,
+                max_chars=effective_max_chars,
+                focus=normalized_focus or None,
+            )
+            # 正文过短且命中验证码特征时判定为反爬。
+            if self._looks_like_anti_bot(extracted):
+                # 抛出可识别的反爬异常。
+                raise CrawlAntiBotError(
+                    "页面疑似验证码或 JavaScript 访问挑战",
+                    details={"url": final_url, "status_code": status_code},
+                )
+            # 正文为空说明页面可能是纯脚本应用，返回明确错误。
+            if extracted.raw_text_length < 10:
+                # 空正文不应写入数据库。
+                raise CrawlError(
+                    "页面未提取到有效正文",
+                    details={
+                        "url": final_url,
+                        "status_code": status_code,
+                        "content_type": content_type,
+                    },
+                )
         # 计算耗时。
         elapsed_ms = int((time.monotonic() - started) * 1000)
         # 返回结构化结果。

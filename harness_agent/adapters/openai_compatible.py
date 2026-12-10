@@ -12,10 +12,12 @@ import codecs
 import json
 # random 用于退避抖动，实际算法复用 RetryPolicy。
 import random
+import re
 # time 用于记录模型调用耗时。
 import time
 # AsyncIterator 标注流式方法。
 from typing import Any, AsyncIterator
+from urllib.parse import urlsplit
 
 # aiohttp 是异步模型请求客户端。
 import aiohttp
@@ -41,6 +43,9 @@ from harness_agent.core.schemas import (
 )
 # 通用退避计算。
 from harness_agent.utils.retry import RetryPolicy
+
+_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
+_MARKDOWN_ATTACHMENT_LINK = re.compile(r"(!)?\[([^\]]*)\]\((https?://[^)\s]+)\)")
 
 
 class OpenAICompatibleAdapter(ModelAdapter):
@@ -100,12 +105,45 @@ class OpenAICompatibleAdapter(ModelAdapter):
     def _build_payload(self, request: ModelRequest, *, stream: bool) -> dict[str, Any]:
         """把内部 ModelRequest 转换成接口请求体。"""
 
+        messages = []
+        for message in request.messages:
+            serialized_message = message.to_openai_dict()
+            if message.role == "user" and message.content:
+                parts: list[dict[str, Any]] = []
+                cursor = 0
+                for match in _MARKDOWN_ATTACHMENT_LINK.finditer(message.content):
+                    bang, label, url = match.groups()
+                    is_image = bang == "!" or (
+                        "附件" in label
+                        and urlsplit(url).path.lower().endswith(_IMAGE_EXTENSIONS)
+                    )
+                    if not is_image:
+                        continue
+                    surrounding_text = message.content[cursor : match.start()]
+                    if surrounding_text:
+                        parts.append({"type": "text", "text": surrounding_text})
+                    if label:
+                        parts.append({"type": "text", "text": label})
+                    parts.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": url},
+                        }
+                    )
+                    cursor = match.end()
+                if parts:
+                    trailing_text = message.content[cursor:]
+                    if trailing_text:
+                        parts.append({"type": "text", "text": trailing_text})
+                    serialized_message["content"] = parts
+            messages.append(serialized_message)
+
         # 基础字段。
         payload: dict[str, Any] = {
             # 模型名称。
             "model": self.config.model,
             # 消息上下文。
-            "messages": [message.to_openai_dict() for message in request.messages],
+            "messages": messages,
             # 温度。
             "temperature": request.temperature,
             # 最大输出。
@@ -191,12 +229,40 @@ class OpenAICompatibleAdapter(ModelAdapter):
                                     "body_preview": text[:500],
                                 },
                             ) from exc
-                        # 记录请求耗时和 token 用量。
+                        # 记录请求耗时、结束原因和 token 用量。
+                        choices_data = data.get("choices")
+                        first_choice = (
+                            choices_data[0]
+                            if isinstance(choices_data, list)
+                            and choices_data
+                            and isinstance(choices_data[0], dict)
+                            else {}
+                        )
+                        usage_data = data.get("usage")
+                        prompt_tokens = (
+                            usage_data.get("prompt_tokens")
+                            if isinstance(usage_data, dict)
+                            else None
+                        )
+                        completion_tokens = (
+                            usage_data.get("completion_tokens")
+                            if isinstance(usage_data, dict)
+                            else None
+                        )
+                        total_tokens = (
+                            usage_data.get("total_tokens")
+                            if isinstance(usage_data, dict)
+                            else None
+                        )
                         logger.debug(
-                            "模型调用成功 provider={} model={} attempt={} elapsed_ms={}",
+                            "模型调用成功 provider={} model={} attempt={} finish_reason={} prompt_tokens={} completion_tokens={} total_tokens={} elapsed_ms={}",
                             self.provider_name,
                             self.config.model,
                             attempt,
+                            first_choice.get("finish_reason"),
+                            prompt_tokens,
+                            completion_tokens,
+                            total_tokens,
                             int((time.monotonic() - started) * 1000),
                         )
                         # 返回响应字典。

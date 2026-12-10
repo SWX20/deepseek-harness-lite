@@ -4,7 +4,7 @@
 import unittest
 
 # 被测函数。
-from harness_agent.utils.html_extract import html_to_markdown
+from harness_agent.utils.html_extract import extract_focused_markdown, html_to_markdown
 # 测试页面。
 from tests.helpers import ARTICLE_HTML
 
@@ -55,6 +55,71 @@ class HTMLExtractTests(unittest.TestCase):
         self.assertIn("[正文已截断]", result.markdown)
         # 输出长度不会远超限制。
         self.assertLess(len(result.markdown), 1100)
+
+    def test_body_with_boilerplate_class_is_not_removed(self) -> None:
+        """body 节点即使携带 header/menu 等类名，也不得把整页正文清空。"""
+
+        html = (
+            "<html><head><title>测试</title></head>"
+            '<body class="has-header main-menu">'
+            "<p>重要正文内容需要完整保留。</p>"
+            "</body></html>"
+        )
+        result = html_to_markdown(html, base_url="https://example.com")
+        self.assertIn("重要正文内容需要完整保留。", result.markdown)
+        self.assertGreater(result.raw_text_length, 10)
+
+    def test_head_title_only_page_extracts_empty_body(self) -> None:
+        """仅含 title 而正文为空的空壳页，不应把 head/title 当成正文文本。"""
+
+        html = (
+            "<html><head><title>Resolution 3 (2022) - BIPM</title></head>"
+            "<body><script>window.x=1;</script></body></html>"
+        )
+        result = html_to_markdown(html, base_url="https://example.com")
+        self.assertEqual(result.title, "Resolution 3 (2022) - BIPM")
+        self.assertEqual(result.markdown, "")
+        self.assertEqual(result.raw_text_length, 0)
+
+    def test_html_to_markdown_focus_extracts_matching_tail_section(self) -> None:
+        """提供焦点词时，应优先截取长网页末尾匹配的表格并保留开头概览与上下邻段。"""
+
+        filler = "\n\n".join(f"<p>第 {i} 段背景说明与常规业务陈述内容。</p>" for i in range(1, 60))
+        html = (
+            "<html><head><title>2026 中期报告</title></head><body>"
+            "<article><h1>公司 2026 年中期业绩</h1>"
+            "<p>报告期间：截至 2026 年 6 月 30 日止六个月（单位：千美元）。</p>"
+            f"{filler}"
+            "<p>非国际财务报告准则调节表如下：</p>"
+            "<p>上市开支为 5,733 千美元，上年同期为 2,943 千美元。</p>"
+            "<p>经调整净亏损为 293,031 千美元。</p>"
+            "</article></body></html>"
+        )
+        result = html_to_markdown(
+            html,
+            base_url="https://example.com",
+            max_chars=1200,
+            focus="上市开支 5733 千美元",
+        )
+        self.assertTrue(result.truncated)
+        self.assertIn("截至 2026 年 6 月 30 日止六个月", result.markdown)
+        self.assertIn("5,733 千美元", result.markdown)
+        self.assertIn("非国际财务报告准则调节表", result.markdown)
+        self.assertIn("已按焦点关键词截取相关片段", result.markdown)
+
+    def test_extract_focused_markdown_handles_single_giant_block_and_miss(self) -> None:
+        """无空行超长文本块应可定位窗口，未命中焦点词时应优雅回退前缀并给出提示。"""
+
+        giant = ("前面是冗长的业务介绍。" * 80) + "关键指标：Listing expenses 5,733 thousand USD。" + ("后面是附录说明。" * 80)
+        hit_text, hit_truncated = extract_focused_markdown(giant, "Listing expenses", 900)
+        self.assertTrue(hit_truncated)
+        self.assertIn("5,733 thousand USD", hit_text)
+        self.assertIn("已按焦点关键词截取相关片段", hit_text)
+
+        miss_text, miss_truncated = extract_focused_markdown(giant, "不存在的关键词", 900)
+        self.assertTrue(miss_truncated)
+        self.assertIn("未在全文匹配到焦点词", miss_text)
+        self.assertIn("前面是冗长的业务介绍", miss_text)
 
 
 if __name__ == "__main__":

@@ -69,7 +69,13 @@ class ToolPresetTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ConfigurationError) as raised:
             get_tool_preset("not-configured")
 
-        self.assertEqual(raised.exception.details["available"], ["research"])
+        self.assertEqual(raised.exception.details["available"], ["research", "runner"])
+
+    def test_runner_preset_omits_redundant_crawl_webpage(self) -> None:
+        """非交互 Runner 模式不持久化网页，应精简移除冗余的 crawl_webpage 工具。"""
+
+        preset = get_tool_preset("runner")
+        self.assertEqual(preset.tool_names, ("websearch", "web_fetch", "write_file"))
 
     def test_tavily_backend_requires_api_key(self) -> None:
         """选择 Tavily 时必须提供 API Key。"""

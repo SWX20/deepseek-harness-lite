@@ -26,6 +26,11 @@ TOOL_PRESETS = {
         tool_names=("websearch", "web_fetch", "crawl_webpage"),
         description="网页调研：允许搜索公开网页、读取指定网页并保存抓取结果。",
     ),
+    "runner": ToolPreset(
+        name="runner",
+        tool_names=("websearch", "web_fetch", "write_file"),
+        description="非交互单题运行：允许网页调研并在本题工作目录生成文件。",
+    ),
 }
 
 

@@ -39,11 +39,13 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
     """验证模型和工具的多轮协作。"""
 
     def test_system_prompt_allows_offline_fallback(self) -> None:
-        """提示词必须允许搜索失败后基于模型知识回答。"""
+        """提示词必须允许搜索失败后基于模型知识回答，并包含冲突核验指引。"""
 
         self.assertIn("未能联网核实", DEFAULT_SYSTEM_PROMPT)
         self.assertIn("不要只回复失败原因", DEFAULT_SYSTEM_PROMPT)
         self.assertIn("没有来源支持的结论", DEFAULT_SYSTEM_PROMPT)
+        self.assertIn("多源存在冲突时", DEFAULT_SYSTEM_PROMPT)
+        self.assertIn("中性关键词", DEFAULT_SYSTEM_PROMPT)
 
     async def test_agent_executes_websearch_and_web_fetch_concurrently(self) -> None:
         """模型同一轮请求搜索和抓取时，两项工具应并发执行。"""
@@ -586,6 +588,460 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(adapter.requests[1].messages[-1].role, "tool")
         self.assertEqual(adapter.requests[1].messages[-1].content, "5")
         self.assertIsNotNone(session)
+
+    async def test_validation_error_does_not_consume_search_budget(self) -> None:
+        """工具参数校验失败未发起外部请求，不应消耗搜索预算。"""
+
+        class SearchArgs(BaseModel):
+            query: str
+
+        registry = ToolRegistry()
+
+        @registry.tool(name="websearch")
+        async def websearch_tool(args: SearchArgs, context: ToolContext) -> ToolResult:
+            return ToolResult(content=f"ok:{args.query}")
+
+        adapter = ScriptedModelAdapter(
+            [
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(id="bad-1", name="websearch", arguments={}),
+                    ],
+                    finish_reason="tool_calls",
+                ),
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(id="good-1", name="websearch", arguments={"query": "ok"}),
+                    ],
+                    finish_reason="tool_calls",
+                ),
+                ModelResponse(content="搜索完成。", finish_reason="stop"),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            agent = Agent(
+                adapter=adapter,
+                registry=registry,
+                sessions=SessionManager(),
+                trace_factory=lambda session_id: TraceRecorder(temp_dir, session_id),
+                config=AgentConfig(max_steps=4, timeout_seconds=5, max_search_calls=1),
+            )
+            result = await agent.run("参数出错后重试")
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.answer, "搜索完成。")
+        self.assertEqual(adapter.requests[2].messages[-1].content, "ok:ok")
+
+    async def test_search_budget_exhaustion_still_allows_write_file(self) -> None:
+        """搜索预算耗尽后若仍有其他可用工具，下一轮应隐藏搜索工具但保留 write_file。"""
+
+        registry = ToolRegistry()
+
+        @registry.tool(name="websearch")
+        async def websearch_tool(args: AddArgs, context: ToolContext) -> ToolResult:
+            return ToolResult(content="search ok")
+
+        @registry.tool(name="write_file")
+        async def write_file_tool(args: AddArgs, context: ToolContext) -> ToolResult:
+            return ToolResult(content=f"written:{args.a + args.b}")
+
+        adapter = ScriptedModelAdapter(
+            [
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(id="s1", name="websearch", arguments={"a": 1, "b": 2}),
+                        ToolCall(id="s2", name="websearch", arguments={"a": 3, "b": 4}),
+                    ],
+                    finish_reason="tool_calls",
+                ),
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(id="w1", name="write_file", arguments={"a": 19, "b": 23}),
+                    ],
+                    finish_reason="tool_calls",
+                ),
+                ModelResponse(content="已写入结果文件。", finish_reason="stop"),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            agent = Agent(
+                adapter=adapter,
+                registry=registry,
+                sessions=SessionManager(),
+                trace_factory=lambda session_id: TraceRecorder(temp_dir, session_id),
+                config=AgentConfig(max_steps=4, timeout_seconds=5, max_search_calls=1),
+            )
+            result = await agent.run("搜索并写入文件")
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.answer, "已写入结果文件。")
+        second_turn_tools = [spec.name for spec in adapter.requests[1].tools]
+        self.assertEqual(second_turn_tools, ["write_file"])
+        self.assertEqual(adapter.requests[2].messages[-1].content, "written:42")
+
+    async def test_empty_response_after_tools_recovers_via_forced_answer(self) -> None:
+        """工具执行后若模型返回空正文，应自动切换无工具强制作答并提高输出上限。"""
+
+        registry = ToolRegistry()
+
+        @registry.tool(name="noop")
+        async def noop(args: AddArgs, context: ToolContext) -> ToolResult:
+            return ToolResult(content="tool evidence")
+
+        adapter = ScriptedModelAdapter(
+            [
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(id="call-1", name="noop", arguments={"a": 1, "b": 2})
+                    ],
+                    finish_reason="tool_calls",
+                ),
+                ModelResponse(content="", finish_reason="length"),
+                ModelResponse(content="恢复后的准确结论。", finish_reason="stop"),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            agent = Agent(
+                adapter=adapter,
+                registry=registry,
+                sessions=SessionManager(),
+                trace_factory=lambda session_id: TraceRecorder(temp_dir, session_id),
+                config=AgentConfig(max_steps=4, timeout_seconds=5, max_tokens=1024),
+            )
+            result = await agent.run("测试空回复自动恢复")
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.answer, "恢复后的准确结论。")
+        self.assertEqual(adapter.requests[2].tools, [])
+        self.assertGreaterEqual(adapter.requests[2].max_tokens, 4096)
+
+    async def test_single_turn_context_trimming_compacts_older_tool_messages(self) -> None:
+        """单轮任务内工具输出超预算时，应优先压缩较早的工具结果并完整保留最新结果。"""
+
+        registry = ToolRegistry()
+
+        @registry.tool(name="read_doc")
+        async def read_doc(args: AddArgs, context: ToolContext) -> ToolResult:
+            marker = f"工具第{args.a}次输出-"
+            return ToolResult(content=marker + ("正文" * 900))
+
+        adapter = ScriptedModelAdapter(
+            [
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(id="c1", name="read_doc", arguments={"a": 1, "b": 0})
+                    ],
+                    finish_reason="tool_calls",
+                ),
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(id="c2", name="read_doc", arguments={"a": 2, "b": 0})
+                    ],
+                    finish_reason="tool_calls",
+                ),
+                ModelResponse(content="综合最新工具结果作答。", finish_reason="stop"),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            agent = Agent(
+                adapter=adapter,
+                registry=registry,
+                sessions=SessionManager(),
+                trace_factory=lambda session_id: TraceRecorder(temp_dir, session_id),
+                config=AgentConfig(max_steps=4, timeout_seconds=5, max_context_chars=4000),
+            )
+            result = await agent.run("单轮连续调用工具")
+
+        self.assertTrue(result.success)
+        third_messages = adapter.requests[2].messages
+        self.assertLessEqual(Agent._context_size(third_messages), 4000)
+        tool_messages = [message for message in third_messages if message.role == "tool"]
+        self.assertEqual(len(tool_messages), 2)
+        self.assertIn("较早工具输出已裁剪", tool_messages[0].content or "")
+        self.assertNotIn("较早工具输出已裁剪", tool_messages[1].content or "")
+        self.assertTrue((tool_messages[1].content or "").startswith("工具第2次输出-"))
+
+    async def test_earlier_tool_batches_kept_intact_below_context_threshold(self) -> None:
+        """上下文未达到预算的 75% 时，不得无故折叠较早工具调用批次中的线索。"""
+
+        registry = ToolRegistry()
+
+        @registry.tool(name="read_doc")
+        async def read_doc(args: AddArgs, context: ToolContext) -> ToolResult:
+            return ToolResult(content=f"批次{args.a}-" + ("关键线索" * 600))
+
+        adapter = ScriptedModelAdapter(
+            [
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(id="c1", name="read_doc", arguments={"a": 1, "b": 0})
+                    ],
+                    finish_reason="tool_calls",
+                ),
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(id="c2", name="read_doc", arguments={"a": 2, "b": 0})
+                    ],
+                    finish_reason="tool_calls",
+                ),
+                ModelResponse(content="保留全部线索后完成回答。", finish_reason="stop"),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            agent = Agent(
+                adapter=adapter,
+                registry=registry,
+                sessions=SessionManager(),
+                trace_factory=lambda session_id: TraceRecorder(temp_dir, session_id),
+                config=AgentConfig(max_steps=4, timeout_seconds=5, max_context_chars=40000),
+            )
+            result = await agent.run("多步连续检索")
+
+        self.assertTrue(result.success)
+        third_tools = [m for m in adapter.requests[2].messages if m.role == "tool"]
+        self.assertEqual(len(third_tools), 2)
+        self.assertNotIn("较早工具输出已裁剪", third_tools[0].content or "")
+        self.assertNotIn("较早工具输出已裁剪", third_tools[1].content or "")
+
+    async def test_compacting_earlier_websearch_preserves_later_entries_and_urls(self) -> None:
+        """折叠较早的 websearch 输出时，应先去预读并均匀缩短摘要，完整保留第 4-6 条关键结果与 URL。"""
+
+        search_output = "\n".join(
+            [
+                "搜索关键词：人物 学历",
+                "成功后端：tavily",
+                "1. 结果一\n   摘要：" + ("冗余背景内容" * 100) + "\n   来源：https://example.com/1（搜索后端：tavily）",
+                "2. 结果二\n   摘要：" + ("二手转述说明" * 100) + "\n   来源：https://example.com/2（搜索后端：tavily）",
+                "3. 结果三\n   摘要：" + ("其他报道内容" * 100) + "\n   来源：https://example.com/3（搜索后端：tavily）",
+                "4. 结果四 关键人物简介\n   摘要：关键线索：毕业于 UIUC 数据科学相关专业。\n   来源：https://zhidao.example.com/uiuc（搜索后端：tavily）",
+                "5. 结果五 本人社交主页\n   摘要：一手发言：UIUC 同学还在实习。\n   来源：https://x.com/example/uiuc（搜索后端：tavily）",
+                "\n深层正文摘录（单页内容）：\n[1] 百科\nhttps://example.com/1\n" + ("导航介绍" * 500),
+            ]
+        )
+
+        compacted = Agent._compact_tool_output(search_output, max_chars=2400)
+        self.assertLessEqual(len(compacted), 2700)
+        self.assertIn("4. 结果四 关键人物简介", compacted)
+        self.assertIn("毕业于 UIUC 数据科学相关专业", compacted)
+        self.assertIn("https://zhidao.example.com/uiuc", compacted)
+        self.assertIn("5. 结果五 本人社交主页", compacted)
+        self.assertIn("https://x.com/example/uiuc", compacted)
+        self.assertIn("较早预读正文已折叠", compacted)
+
+    async def test_verify_min_tool_calls_threshold(self) -> None:
+        """设置 verify_min_tool_calls=3 时，2 次工具调用跳过核验，3 次及以上才触发核验。"""
+
+        registry = ToolRegistry()
+
+        @registry.tool(name="ping")
+        async def ping(args: AddArgs, context: ToolContext) -> ToolResult:
+            return ToolResult(content=f"ok-{args.a}")
+
+        # 场景 A：仅 2 次工具调用 -> 不触发核验
+        adapter_low = ScriptedModelAdapter(
+            [
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(id="p1", name="ping", arguments={"a": 1, "b": 0}),
+                        ToolCall(id="p2", name="ping", arguments={"a": 2, "b": 0}),
+                    ],
+                    finish_reason="tool_calls",
+                ),
+                ModelResponse(content="两次工具后直接给出的结论，无需核验。", finish_reason="stop"),
+            ]
+        )
+        # 场景 B：3 次工具调用 -> 触发第 3 次模型调用做核验
+        adapter_high = ScriptedModelAdapter(
+            [
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(id="p1", name="ping", arguments={"a": 1, "b": 0}),
+                        ToolCall(id="p2", name="ping", arguments={"a": 2, "b": 0}),
+                        ToolCall(id="p3", name="ping", arguments={"a": 3, "b": 0}),
+                    ],
+                    finish_reason="tool_calls",
+                ),
+                ModelResponse(content="草稿结论内容", finish_reason="stop"),
+                ModelResponse(content="核验后修正结论内容", finish_reason="stop"),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cfg = AgentConfig(
+                max_steps=4,
+                timeout_seconds=5,
+                verify_answers=True,
+                verify_min_tool_calls=3,
+                verify_min_chars=1,
+            )
+            res_low = await Agent(
+                adapter=adapter_low,
+                registry=registry,
+                sessions=SessionManager(),
+                trace_factory=lambda sid: TraceRecorder(temp_dir, sid),
+                config=cfg,
+            ).run("简单两步题")
+            res_high = await Agent(
+                adapter=adapter_high,
+                registry=registry,
+                sessions=SessionManager(),
+                trace_factory=lambda sid: TraceRecorder(temp_dir, sid),
+                config=cfg,
+            ).run("复杂三步题")
+
+        self.assertEqual(res_low.iterations, 2)
+        self.assertEqual(res_low.answer, "两次工具后直接给出的结论，无需核验。")
+        self.assertEqual(res_high.iterations, 3)
+        self.assertEqual(res_high.answer, "核验后修正结论内容")
+
+    async def test_all_limited_batch_forces_answer_immediately(self) -> None:
+        """当模型同轮仅请求已被限流的工具（无可实际执行调用）时，应立即强制作答而非多耗一轮。"""
+
+        registry = ToolRegistry()
+
+        @registry.tool(name="websearch")
+        async def websearch_tool(args: AddArgs, context: ToolContext) -> ToolResult:
+            return ToolResult(content="第一轮结果")
+
+        @registry.tool(name="write_file")
+        async def write_file_tool(args: AddArgs, context: ToolContext) -> ToolResult:
+            return ToolResult(content="ok")
+
+        adapter = ScriptedModelAdapter(
+            [
+                ModelResponse(
+                    tool_calls=[ToolCall(id="s1", name="websearch", arguments={"a": 1, "b": 0})],
+                    finish_reason="tool_calls",
+                ),
+                ModelResponse(
+                    tool_calls=[ToolCall(id="s2", name="websearch", arguments={"a": 2, "b": 0})],
+                    finish_reason="tool_calls",
+                ),
+                ModelResponse(content="立即强制作答的结论。", finish_reason="stop"),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            agent = Agent(
+                adapter=adapter,
+                registry=registry,
+                sessions=SessionManager(),
+                trace_factory=lambda sid: TraceRecorder(temp_dir, sid),
+                config=AgentConfig(max_steps=6, timeout_seconds=5, max_search_calls=1),
+            )
+            result = await agent.run("测试限流幻觉立即收尾")
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.answer, "立即强制作答的结论。")
+        self.assertEqual(result.iterations, 3)
+        self.assertEqual(adapter.requests[2].tools, [])
+
+    async def test_deadline_reserve_triggers_forced_answer_before_timeout(self) -> None:
+        """已有工具结果且剩余时间进入收尾保留窗口时，应自动停止调工具并强制作答而非超时失败。"""
+
+        registry = ToolRegistry()
+
+        @registry.tool(name="slow_once")
+        async def slow_once(args: AddArgs, context: ToolContext) -> ToolResult:
+            await asyncio.sleep(0.28)
+            return ToolResult(content="已抓取的关键证据")
+
+        adapter = ScriptedModelAdapter(
+            [
+                ModelResponse(
+                    tool_calls=[ToolCall(id="s1", name="slow_once", arguments={"a": 1, "b": 0})],
+                    finish_reason="tool_calls",
+                ),
+                ModelResponse(content="时间保底强制作答结论。", finish_reason="stop"),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            agent = Agent(
+                adapter=adapter,
+                registry=registry,
+                sessions=SessionManager(),
+                trace_factory=lambda sid: TraceRecorder(temp_dir, sid),
+                config=AgentConfig(max_steps=5, timeout_seconds=0.35),
+            )
+            result = await agent.run("测试剩余时间兜底收尾")
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.answer, "时间保底强制作答结论。")
+        self.assertEqual(result.iterations, 2)
+        self.assertEqual(adapter.requests[1].tools, [])
+        self.assertIn("时间上限", adapter.requests[1].messages[-1].content or "")
+
+    async def test_exhausted_search_budget_adds_system_notice_on_next_turn(self) -> None:
+        """websearch 额度用尽且仍有其余工具可用时，下一轮 system 应提示勿再调搜索且不篡改 tool 原文。"""
+
+        registry = ToolRegistry()
+
+        @registry.tool(name="websearch")
+        async def websearch_tool(args: AddArgs, context: ToolContext) -> ToolResult:
+            return ToolResult(content="原始搜索结果正文")
+
+        @registry.tool(name="write_file")
+        async def write_file_tool(args: AddArgs, context: ToolContext) -> ToolResult:
+            return ToolResult(content="ok")
+
+        adapter = ScriptedModelAdapter(
+            [
+                ModelResponse(
+                    tool_calls=[ToolCall(id="ws1", name="websearch", arguments={"a": 1, "b": 0})],
+                    finish_reason="tool_calls",
+                ),
+                ModelResponse(content="结合原始搜索结果的最终回答。", finish_reason="stop"),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            agent = Agent(
+                adapter=adapter,
+                registry=registry,
+                sessions=SessionManager(),
+                trace_factory=lambda sid: TraceRecorder(temp_dir, sid),
+                config=AgentConfig(max_steps=4, timeout_seconds=5, max_search_calls=1),
+            )
+            result = await agent.run("测试搜索额度耗尽提示")
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.answer, "结合原始搜索结果的最终回答。")
+        self.assertIn("websearch 额度已用尽", adapter.requests[1].messages[0].content or "")
+        self.assertEqual(adapter.requests[1].messages[-1].content, "原始搜索结果正文")
+
+    async def test_forced_answer_recovers_with_tool_evidence_when_model_errors(self) -> None:
+        """强制收尾轮模型请求报错但已有成功工具证据时，应兜底返回证据摘要而不让整题失败。"""
+
+        registry = ToolRegistry()
+
+        @registry.tool(name="websearch")
+        async def websearch_tool(args: AddArgs, context: ToolContext) -> ToolResult:
+            return ToolResult(content="搜索结果：关键证据条目 A 与来源链接")
+
+        class FlakyForcedAdapter(ScriptedModelAdapter):
+            async def complete(self, request):
+                if len(self.requests) >= 1:
+                    self.requests.append(request)
+                    raise RuntimeError("上游代理连接中断")
+                return await super().complete(request)
+
+        adapter = FlakyForcedAdapter(
+            [
+                ModelResponse(
+                    tool_calls=[ToolCall(id="ws1", name="websearch", arguments={"a": 1, "b": 0})],
+                    finish_reason="tool_calls",
+                ),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            agent = Agent(
+                adapter=adapter,
+                registry=registry,
+                sessions=SessionManager(),
+                trace_factory=lambda sid: TraceRecorder(temp_dir, sid),
+                config=AgentConfig(max_steps=1, timeout_seconds=5),
+            )
+            result = await agent.run("测试收尾异常兜底")
+
+        self.assertTrue(result.success)
+        self.assertIn("关键证据条目 A", result.answer)
 
     def _assert_tool_calls_paired(self, messages) -> None:
         """断言每条 assistant 工具调用后面都有对应 tool 消息。"""

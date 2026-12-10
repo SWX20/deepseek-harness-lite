@@ -84,6 +84,12 @@ class Settings(BaseModel):
     agent_verify_answers: bool = Field(
         default=_env_bool("AGENT_VERIFY_ANSWERS", True)
     )
+    # 触发事实核验所需的最小工具调用次数，0 表示只要调用过工具即检查。
+    agent_verify_min_tool_calls: int = Field(
+        default=int(_env("AGENT_VERIFY_MIN_TOOL_CALLS", "0")),
+        ge=0,
+        le=20,
+    )
     # 短于该长度的回答跳过核验。
     agent_verify_min_chars: int = Field(
         default=int(_env("AGENT_VERIFY_MIN_CHARS", "120")),
@@ -139,6 +145,10 @@ class Settings(BaseModel):
     )
     # Tavily Key 仅在 WEBSEARCH_BACKENDS 包含 tavily 时使用。
     tavily_api_key: str = Field(default=_env("TAVILY_API_KEY", ""))
+    # Tavily 搜索深度：advanced 提供相关性重排后的精准切片，basic 速度更快。
+    tavily_search_depth: Literal["basic", "advanced"] = Field(
+        default=_env("TAVILY_SEARCH_DEPTH", "advanced")  # type: ignore[arg-type]
+    )
     # 各搜索后端独立请求超时；后端并行运行，因此不会相加。
     websearch_timeout_seconds: float = Field(
         default=float(_env("WEBSEARCH_TIMEOUT_SECONDS", "15")),
@@ -405,6 +415,16 @@ class Settings(BaseModel):
     @classmethod
     def normalize_tavily_api_key(cls, value: str) -> str:
         return value.strip()
+
+    @field_validator("tavily_search_depth", mode="before")
+    @classmethod
+    def normalize_tavily_search_depth(cls, value: object) -> str:
+        """统一规范化并校验 Tavily 搜索深度参数。"""
+
+        normalized = str(value or "advanced").lower().strip()
+        if normalized not in {"basic", "advanced"}:
+            raise ValueError("TAVILY_SEARCH_DEPTH 必须是 basic 或 advanced")
+        return normalized
 
     @field_validator("api_auth_token")
     @classmethod

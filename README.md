@@ -25,6 +25,7 @@ Session 和 tracing 负责“可回放”，存储层负责“把结果留下来
 
 - 模型适配器：抽象基类 + DeepSeek 默认实现 + 任意 OpenAI 兼容接口 + 离线 Mock。
 - 流式与非流式：`complete()` 非流式调用，`stream()` SSE 流式调用，`aggregate_stream()` 聚合流式结果。
+- 图片附件：Runner 提示词中的 Markdown 图片链接会转换为 Chat Completions 图像输入块；服务端模型需支持视觉输入。
 - 参数校验：配置、请求、响应、工具参数、工具返回值全部使用 Pydantic。
 - 工具注册中心：装饰器注册、`pkgutil + importlib` 自动发现、自动生成 JSON Schema。
 - 工具 preset：按 `TOOL_PRESET` 限制模型可见、可执行的工具集合。
@@ -39,6 +40,7 @@ Session 和 tracing 负责“可回放”，存储层负责“把结果留下来
 - 日志追踪：应用日志 `logs/app.log`，每任务独立 `logs/runs/{session_id}.jsonl`。
 - 持久化：默认 SQLite，支持 MySQL 连接池和 UPSERT 建表脚本。
 - 入口：交互式终端 TUI、命令行 CLI，可选 FastAPI 极简接口。
+- Runner：使用 `dsh --baseurl <地址> --key <凭据> prompt "<完整提示词>"` 执行单题并输出标记包裹的 JSON 结果和绝对路径 JSONL trace；脱敏调试轨迹另外保存在 `HARNESS_BENCH_HOME/debug-traces`（默认 `~/.harness-bench/runner/debug-traces`）；原交互式终端命令为 `dsh-tui`。
 - 测试：标准库 `unittest`，无需 pytest 也能运行。
 
 ## 3. 目录结构
@@ -446,11 +448,11 @@ python examples/mock_demo.py
 | `LLM_MAX_TOKENS` | `2048` | 单次最大输出 token |
 | `LLM_TIMEOUT_SECONDS` | `60` | 模型 HTTP 超时 |
 | `LLM_MAX_RETRIES` | `2` | 模型 429/5xx/网络错误重试次数 |
-| `AGENT_MAX_STEPS` | `5` | 最大模型决策轮数 |
-| `AGENT_TIMEOUT_SECONDS` | `90` | 整个任务硬超时 |
+| `AGENT_MAX_STEPS` | `7` | 最大模型决策轮数 |
+| `AGENT_TIMEOUT_SECONDS` | `120` | 整个任务硬超时 |
 | `AGENT_MAX_CONTEXT_CHARS` | `48000` | 发给模型的历史字符预算，超出后按完整轮次裁剪 |
-| `AGENT_MAX_SEARCH_CALLS` | `2` | 单轮任务最多执行的搜索调用次数 |
-| `AGENT_MAX_FETCH_CALLS` | `2` | 单轮任务最多执行的网页读取次数 |
+| `AGENT_MAX_SEARCH_CALLS` | `3` | 单轮任务最多执行的搜索调用次数 |
+| `AGENT_MAX_FETCH_CALLS` | `3` | 单轮任务最多执行的网页读取次数 |
 | `AGENT_VERIFY_ANSWERS` | `true` | 工具型回答是否执行事实核验 |
 | `AGENT_VERIFY_MIN_CHARS` | `120` | 短于该长度的回答跳过核验 |
 | `AGENT_VERIFY_LINKS` | `true` | 输出前检查回答中的链接是否可访问 |

@@ -35,8 +35,10 @@ VOID_TAGS = {
     "wbr",
 }
 
-# 这些标签整体丢弃，包括不可执行脚本和典型页面框架。
+# 这些标签整体丢弃，包括不可执行脚本、元信息头与典型页面框架。
 BLOCKED_TAGS = {
+    "head",
+    "title",
     "script",
     "style",
     "noscript",
@@ -224,6 +226,9 @@ def _is_hidden(node: _Node) -> bool:
 def _should_remove(node: _Node) -> bool:
     """判断非根节点是否属于脚本、广告或页面导航。"""
 
+    # 绝不删除顶层 html/body 容器，避免整个页面因 body 上的 header/menu 类名被清空。
+    if node.tag in {"html", "body"}:
+        return False
     # 标签黑名单优先级最高。
     if node.tag in BLOCKED_TAGS:
         # 整棵子树都不需要。
@@ -634,11 +639,203 @@ def _normalize_markdown(markdown: str) -> str:
     return normalized.strip()
 
 
+def _split_focus_terms(focus: str) -> list[str]:
+    """把焦点查询拆分为去重关键词，优先保留有效词与数字。"""
+
+    raw_terms = [
+        term.strip()
+        for term in re.split(r"[\s,，、;；|/\(\)（）\[\]【】\"'“”‘’]+", focus)
+        if term.strip()
+    ]
+    preferred = [
+        term
+        for term in raw_terms
+        if len(term) >= 2 or any(char.isdigit() for char in term)
+    ]
+    selected = preferred or raw_terms
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for term in selected:
+        key = term.casefold()
+        if key not in seen:
+            seen.add(key)
+            deduped.append(term)
+    return deduped
+
+
+def _split_focus_blocks(markdown: str, max_chars: int) -> list[str]:
+    """按段落拆块，并对过长的单一整块按行或滑窗细分以便精确定位。"""
+
+    sub_block_limit = max(800, max_chars // 2)
+    blocks: list[str] = []
+    for raw_block in re.split(r"\n{2,}", markdown):
+        block = raw_block.strip()
+        if not block:
+            continue
+        if len(block) <= sub_block_limit:
+            blocks.append(block)
+            continue
+        lines = block.splitlines()
+        if len(lines) > 1:
+            current_lines: list[str] = []
+            current_len = 0
+            for line in lines:
+                line_len = len(line) + 1
+                if current_lines and current_len + line_len > 800:
+                    blocks.append("\n".join(current_lines))
+                    current_lines = [line]
+                    current_len = len(line)
+                else:
+                    current_lines.append(line)
+                    current_len += line_len
+            if current_lines:
+                blocks.append("\n".join(current_lines))
+            continue
+        # 既无空行又无换行的超长文本（如压缩 PDF/JSON 行），按 800 字符滑窗切分。
+        start = 0
+        step = 600
+        while start < len(block):
+            blocks.append(block[start : start + 800])
+            if start + 800 >= len(block):
+                break
+            start += step
+    return blocks
+
+
+def _prefix_truncate(markdown: str, max_chars: int) -> str:
+    """按段落边界截取前缀，保留尽可能完整的开头语境。"""
+
+    cut_at = markdown.rfind("\n\n", 0, max_chars)
+    cut_at = cut_at if cut_at > max_chars * 0.7 else max_chars
+    return markdown[:cut_at].rstrip()
+
+
+def _head_overview(markdown: str, limit: int) -> str:
+    """提取文档开头概览（标题、时间与单位口径），控制在预算范围内。"""
+
+    if limit <= 0:
+        return ""
+    snippet = markdown[:limit]
+    para_break = snippet.rfind("\n\n")
+    if para_break > limit * 0.4:
+        return snippet[:para_break].rstrip()
+    line_break = snippet.rfind("\n")
+    if line_break > limit * 0.4:
+        return snippet[:line_break].rstrip()
+    return snippet.rstrip()
+
+
+def extract_focused_markdown(
+    markdown: str,
+    focus: str | None,
+    max_chars: int,
+) -> tuple[str, bool]:
+    """按焦点关键词优先抽取匹配段落与相邻上下文；未传焦点或未超限时按前缀规则返回。"""
+
+    if max_chars <= 0 or len(markdown) <= max_chars:
+        return markdown, False
+
+    focus_text = (focus or "").strip()
+    if not focus_text:
+        return _prefix_truncate(markdown, max_chars) + "\n\n[正文已截断]", True
+
+    terms = _split_focus_terms(focus_text)
+    if not terms:
+        return _prefix_truncate(markdown, max_chars) + "\n\n[正文已截断]", True
+
+    blocks = _split_focus_blocks(markdown, max_chars)
+    if not blocks:
+        return _prefix_truncate(markdown, max_chars) + "\n\n[正文已截断]", True
+
+    lower_terms = [term.lower() for term in terms]
+    scored_hits: list[tuple[int, int, int]] = []
+    block_scores: dict[int, tuple[int, int]] = {}
+    for index, block in enumerate(blocks):
+        lowered = block.lower()
+        distinct_hits = 0
+        total_hits = 0
+        for term in lower_terms:
+            count = lowered.count(term)
+            if count > 0:
+                distinct_hits += 1
+                total_hits += count
+        if distinct_hits > 0:
+            score = (distinct_hits, total_hits)
+            block_scores[index] = score
+            scored_hits.append((distinct_hits, total_hits, index))
+
+    if not scored_hits:
+        notice = f"（未在全文匹配到焦点词「{focus_text}」，以下返回页面开头正文）\n\n"
+        body_budget = max(200, max_chars - len(notice) - 16)
+        return notice + _prefix_truncate(markdown, body_budget) + "\n\n[正文已截断]", True
+
+    # 按命中不同词数、总命中次数降序，同分时保留较靠前位置。
+    scored_hits.sort(key=lambda item: (-item[0], -item[1], item[2]))
+
+    overview = _head_overview(markdown, min(700, max_chars // 5))
+    suffix = "\n\n[已按焦点关键词截取相关片段]"
+    gap_marker_len = len("\n\n[...]\n\n")
+    reserved = (len(overview) + gap_marker_len if overview else 0) + len(suffix)
+    remaining_budget = max(300, max_chars - reserved)
+
+    # 先收集候选块优先级（命中块及其紧邻上下块，以保留表头、单位或上下文）。
+    priority_indices: list[int] = []
+    seen_candidate: set[int] = set()
+    for _distinct, _total, hit_idx in scored_hits:
+        for candidate in (hit_idx, hit_idx - 1, hit_idx + 1):
+            if 0 <= candidate < len(blocks) and candidate not in seen_candidate:
+                seen_candidate.add(candidate)
+                priority_indices.append(candidate)
+
+    chosen: set[int] = set()
+    used_chars = 0
+    for idx in priority_indices:
+        block_text = blocks[idx]
+        addition = len(block_text) + (gap_marker_len if chosen else 0)
+        if chosen and used_chars + addition > remaining_budget:
+            continue
+        if not chosen and len(block_text) > remaining_budget:
+            # 单个最高分块仍大于剩余预算时，以首个命中关键词为中心截取窗口。
+            block_lower = block_text.lower()
+            positions = [
+                pos
+                for term in lower_terms
+                if (pos := block_lower.find(term)) >= 0
+            ]
+            anchor = min(positions) if positions else 0
+            half = max(120, remaining_budget // 2)
+            win_start = max(0, anchor - half)
+            win_end = min(len(block_text), win_start + remaining_budget)
+            win_start = max(0, win_end - remaining_budget)
+            window = block_text[win_start:win_end].strip()
+            parts = [part for part in (overview, window) if part]
+            joined = "\n\n[...]\n\n".join(parts)
+            return joined + suffix, True
+        chosen.add(idx)
+        used_chars += addition
+
+    ordered_indices = sorted(chosen)
+    segments: list[str] = []
+    prev_idx: int | None = None
+    for idx in ordered_indices:
+        if prev_idx is None:
+            if idx > 0 and overview:
+                segments.append(overview)
+                segments.append("[...]")
+        elif idx > prev_idx + 1:
+            segments.append("[...]")
+        segments.append(blocks[idx])
+        prev_idx = idx
+
+    return "\n\n".join(segments).rstrip() + suffix, True
+
+
 def html_to_markdown(
     html: str,
     *,
     base_url: str,
     max_chars: int = 12000,
+    focus: str | None = None,
 ) -> ExtractedContent:
     """HTML 转干净 Markdown 的主入口。"""
 
@@ -672,16 +869,8 @@ def html_to_markdown(
             title = _text_content(h1)
     # 原文长度用于反爬和空正文判断。
     raw_length = len(_text_content(content_root))
-    # 超长内容截断，控制模型上下文成本。
-    truncated = len(markdown) > max_chars
-    # 截断时保留前 max_chars 个字符并添加提示。
-    if truncated:
-        # 尽量在段落边界截断。
-        cut_at = markdown.rfind("\n\n", 0, max_chars)
-        # 找不到段落边界时直接按字符截断。
-        cut_at = cut_at if cut_at > max_chars * 0.7 else max_chars
-        # 添加明确标记，告诉模型内容不完整。
-        markdown = markdown[:cut_at].rstrip() + "\n\n[正文已截断]"
+    # 超长内容按焦点窗口或前缀规则截断，控制模型上下文成本。
+    markdown, truncated = extract_focused_markdown(markdown, focus, max_chars)
     # 返回校验后的结果对象。
     return ExtractedContent(
         # 页面标题。

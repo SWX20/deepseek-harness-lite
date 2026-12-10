@@ -65,6 +65,66 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         # 释放连接。
         await adapter.close()
 
+    async def test_markdown_image_prompt_uses_chat_completions_vision_format(self) -> None:
+        """Markdown 附件图片应作为图像块发送，而不是仅作为链接文本。"""
+
+        adapter = self._adapter()
+        request = ModelRequest(
+            messages=[
+                ChatMessage(
+                    role="user",
+                    content='请识别附件 "索引卡"。\n![附件 1](https://example.org/card.png?sig=private)',
+                )
+            ]
+        )
+
+        payload = adapter._build_payload(request, stream=False)
+
+        self.assertEqual(
+            payload["messages"][0]["content"],
+            [
+                {"type": "text", "text": '请识别附件 "索引卡"。\n'},
+                {"type": "text", "text": "附件 1"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "https://example.org/card.png?sig=private"},
+                },
+            ],
+        )
+        await adapter.close()
+
+    async def test_non_bang_image_attachment_link_uses_vision_format(self) -> None:
+        """不带感叹号的图片附件链接应转为图像块，普通网页链接保持纯文本。"""
+
+        adapter = self._adapter()
+        request = ModelRequest(
+            messages=[
+                ChatMessage(
+                    role="user",
+                    content=(
+                        "请结合[附件 1](https://example.org/card.png?sig=1) "
+                        "与[参考资料](https://example.org/doc)回答。"
+                    ),
+                )
+            ]
+        )
+
+        payload = adapter._build_payload(request, stream=False)
+
+        self.assertEqual(
+            payload["messages"][0]["content"],
+            [
+                {"type": "text", "text": "请结合"},
+                {"type": "text", "text": "附件 1"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "https://example.org/card.png?sig=1"},
+                },
+                {"type": "text", "text": " 与[参考资料](https://example.org/doc)回答。"},
+            ],
+        )
+        await adapter.close()
+
     async def test_stream_aggregation(self) -> None:
         """SSE 文本增量可以被聚合为完整响应。"""
 

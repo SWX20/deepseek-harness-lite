@@ -1,5 +1,7 @@
 """爬虫工具测试。"""
 
+from aiohttp import web
+
 # unittest 标准库。
 import unittest
 
@@ -9,7 +11,12 @@ from harness_agent.core.exceptions import (
     CrawlNotFoundError,
 )
 # 爬虫服务与配置。
-from harness_agent.tools.crawler import CrawlService, CrawlerConfig
+from harness_agent.tools.crawler import (
+    USER_AGENTS,
+    CrawlService,
+    CrawlerConfig,
+    _SUPPORTS_BROTLI,
+)
 # 本地测试服务。
 from tests.helpers import LocalTestServer
 
@@ -135,6 +142,65 @@ class CrawlerTests(unittest.IsolatedAsyncioTestCase):
         finally:
             # 关闭。
             await crawler.close()
+
+    def test_accept_encoding_matches_brotli_availability(self) -> None:
+        """请求头压缩编码应匹配运行环境解压能力，且 UA 池全部为合法桌面标识。"""
+
+        crawler = self._crawler()
+        headers = crawler._headers(USER_AGENTS[0])
+        if _SUPPORTS_BROTLI:
+            self.assertIn("br", headers["Accept-Encoding"])
+        else:
+            self.assertEqual(headers["Accept-Encoding"], "gzip, deflate")
+
+        for ua in USER_AGENTS:
+            self.assertNotIn("iPhone", ua)
+            self.assertFalse("AppleWebKit" in ua and "Firefox/" in ua)
+
+    async def test_crawl_accepts_json_api_and_supports_focus(self) -> None:
+        """公开 application/json 接口应可直接抓取，且支持 focus 定位超长文本。"""
+
+        app = web.Application()
+
+        async def json_handler(_request: web.Request) -> web.Response:
+            return web.json_response({"name": "赵泠", "answer_count": 21477})
+
+        async def long_html_handler(_request: web.Request) -> web.Response:
+            filler = "".join(f"<p>第 {i} 段冗长背景叙述，用于填充 HTML 页面正文长度以便触发焦点截取。</p>" for i in range(1, 50))
+            return web.Response(
+                text=(
+                    "<html><head><title>长文档</title></head><body>"
+                    f"<p>开头单位说明：千美元</p>{filler}"
+                    "<p>末段核心数据：上市开支 5,733 千美元。</p>"
+                    "</body></html>"
+                ),
+                content_type="text/html",
+                charset="utf-8",
+            )
+
+        app.router.add_get("/api/member", json_handler)
+        app.router.add_get("/long", long_html_handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+        crawler = self._crawler()
+        try:
+            json_page = await crawler.crawl(f"http://127.0.0.1:{port}/api/member")
+            focused_page = await crawler.crawl(
+                f"http://127.0.0.1:{port}/long",
+                max_chars=1000,
+                focus="上市开支",
+            )
+        finally:
+            await crawler.close()
+            await runner.cleanup()
+
+        self.assertEqual(json_page.status_code, 200)
+        self.assertIn("21477", json_page.markdown)
+        self.assertTrue(focused_page.truncated)
+        self.assertIn("5,733 千美元", focused_page.markdown)
 
 
 if __name__ == "__main__":

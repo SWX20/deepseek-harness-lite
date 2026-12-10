@@ -41,6 +41,7 @@ from harness_agent.tools.websearch import (
     DuckDuckGoSearch,
     MultiBackendSearch,
     SearchBackend,
+    TavilyExtractor,
     TavilySearch,
 )
 from harness_agent.utils.link_check import LinkChecker
@@ -123,6 +124,7 @@ def build_runtime(
     *,
     initialize_storage: bool = True,
     console_level: str = "INFO",
+    log_redact_values: tuple[str, ...] = (),
 ) -> Runtime:
     """装配完整 Runtime。
 
@@ -132,7 +134,11 @@ def build_runtime(
     """
 
     # 配置日志系统。
-    configure_logging(settings.log_dir, console_level=console_level)
+    configure_logging(
+        settings.log_dir,
+        console_level=console_level,
+        redact_values=log_redact_values,
+    )
     # 创建模型适配器。
     adapter = _build_adapter(settings)
     # 先解析工具白名单，再自动发现插件。
@@ -227,12 +233,14 @@ def build_runtime(
         max_fetch_calls=settings.agent_max_fetch_calls,
         # 回答后的事实核验。
         verify_answers=settings.agent_verify_answers,
+        verify_min_tool_calls=settings.agent_verify_min_tool_calls,
         verify_min_chars=settings.agent_verify_min_chars,
         # 输出前检查链接可用性。
         verify_links=settings.agent_verify_links,
     )
     # 按配置创建搜索后端；MultiBackendSearch 负责并发调用和结果融合。
     search_backends: list[SearchBackend] = []
+    url_extractor: TavilyExtractor | None = None
     for backend_name in settings.websearch_backend_names:
         if backend_name == "duckduckgo":
             search_backends.append(
@@ -246,11 +254,20 @@ def build_runtime(
             search_backends.append(
                 TavilySearch(
                     api_key=settings.tavily_api_key,
+                    search_depth=settings.tavily_search_depth,
                     timeout_seconds=settings.websearch_timeout_seconds,
                     max_retries=settings.websearch_max_retries,
                     retry_base_delay_seconds=settings.websearch_retry_base_delay_seconds,
                 )
             )
+            if settings.tavily_api_key:
+                # 启用 Tavily 时同步配置网页正文回退提取器，解决 403/JS 渲染/PDF 读取受限问题。
+                url_extractor = TavilyExtractor(
+                    api_key=settings.tavily_api_key,
+                    timeout_seconds=max(settings.websearch_timeout_seconds, 25.0),
+                    max_retries=1,
+                    retry_base_delay_seconds=settings.websearch_retry_base_delay_seconds,
+                )
 
     # 工具服务依赖。
     services: dict[str, Any] = {
@@ -263,6 +280,8 @@ def build_runtime(
         ),
         # 爬虫服务。
         "crawler": crawler,
+        # 网页正文提取回退服务。
+        "url_extractor": url_extractor,
         # 存储服务。
         "storage": storage,
         # 存储失败是否必须让任务失败。
@@ -329,6 +348,7 @@ async def build_runtime_async(
     *,
     initialize_storage: bool = True,
     console_level: str = "INFO",
+    log_redact_values: tuple[str, ...] = (),
 ) -> Runtime:
     """异步装配版本，FastAPI 和 asyncio CLI 应优先使用。"""
 
@@ -337,6 +357,7 @@ async def build_runtime_async(
         settings,
         initialize_storage=False,
         console_level=console_level,
+        log_redact_values=log_redact_values,
     )
     # 按需初始化存储。
     if initialize_storage:

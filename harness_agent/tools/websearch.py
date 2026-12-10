@@ -2,11 +2,12 @@
 
 import asyncio
 import json
+import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 from urllib.parse import parse_qs, parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import aiohttp
@@ -14,11 +15,14 @@ from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field
 
 from harness_agent.core.exceptions import WebSearchError
+from harness_agent.utils.html_extract import extract_focused_markdown
 from harness_agent.utils.retry import RetryPolicy
 
 DUCKDUCKGO_HTML_URL = "https://html.duckduckgo.com/html/"
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
+TAVILY_EXTRACT_URL = "https://api.tavily.com/extract"
 MAX_SEARCH_RESPONSE_BYTES = 1_000_000
+MAX_EXTRACT_RESPONSE_BYTES = 4_000_000
 SearchTimeRange = Literal["day", "week", "month", "year"]
 
 
@@ -30,6 +34,7 @@ class WebSearchResult(BaseModel):
     title: str
     url: str
     snippet: str = ""
+    published_date: str = ""
     sources: list[str] = Field(default_factory=list)
 
 
@@ -339,6 +344,55 @@ class DuckDuckGoSearch:
         return parse_duckduckgo_html(html, limit=limit)
 
 
+_IMAGE_ONLY_LINE_RE = re.compile(
+    r"^\s*(?:!\[[^\]]*\]\([^)]+\)|\[!\[[^\]]*\]\([^)]+\)\]\([^)]+\))\s*$"
+)
+_MARKDOWN_LINK_RE = re.compile(r"\[[^\]]*\]\([^)]+\)")
+_INVALID_PAGE_KEYWORDS = (
+    "page not found",
+    "404 not found",
+    "404 error",
+    "安全验证",
+    "access denied",
+    "just a moment",
+    "checking your browser",
+    "请开启javascript",
+    "请启用javascript",
+)
+
+
+def _clean_extracted_markdown(text: str) -> str:
+    """清理提取正文中的纯图片占位行与顶部连续导航链接菜单。"""
+
+    kept_lines: list[str] = []
+    for line in text.splitlines():
+        if _IMAGE_ONLY_LINE_RE.match(line):
+            continue
+        links = _MARKDOWN_LINK_RE.findall(line)
+        if len(links) >= 4:
+            residual = _MARKDOWN_LINK_RE.sub("", line)
+            residual_text = re.sub(r"[\s|*•·\-_/\\[\]()]+", "", residual)
+            if len(residual_text) < 15:
+                continue
+        kept_lines.append(line.rstrip())
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept_lines)).strip()
+
+
+def _looks_like_invalid_extracted_page(title: str, markdown: str) -> bool:
+    """识别 404 错误页或安全验证拦截页，防止污染模型上下文。"""
+
+    title_lower = title.strip().lower()
+    if any(
+        token in title_lower
+        for token in ("page not found", "404", "安全验证", "access denied")
+    ):
+        return True
+    head_lower = f"{title}\n{markdown[:350]}".lower()
+    return len(markdown) < 1500 and any(
+        keyword in head_lower for keyword in _INVALID_PAGE_KEYWORDS
+    )
+
+
 class TavilySearch:
     """Tavily JSON 搜索客户端。"""
 
@@ -349,6 +403,8 @@ class TavilySearch:
         *,
         api_key: str,
         endpoint: str = TAVILY_SEARCH_URL,
+        search_depth: Literal["basic", "advanced"] = "advanced",
+        chunks_per_source: int = 3,
         timeout_seconds: float = 15.0,
         max_response_bytes: int = MAX_SEARCH_RESPONSE_BYTES,
         max_retries: int = 2,
@@ -358,6 +414,8 @@ class TavilySearch:
             raise ValueError("Tavily API Key 不能为空")
         self.api_key = api_key.strip()
         self.endpoint = endpoint
+        self.search_depth = search_depth
+        self.chunks_per_source = max(1, min(5, int(chunks_per_source)))
         self.timeout_seconds = timeout_seconds
         self.max_response_bytes = max_response_bytes
         self._retry_policy = RetryPolicy(
@@ -373,15 +431,19 @@ class TavilySearch:
         *,
         limit: int = 5,
         time_range: SearchTimeRange | None = None,
+        search_depth: Literal["basic", "advanced"] | None = None,
     ) -> list[WebSearchResult]:
         normalized_query = _validate_search_request(query, limit, time_range)
         timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
+        depth = search_depth or self.search_depth
         request_payload: dict[str, object] = {
             "api_key": self.api_key,
             "query": normalized_query,
-            "search_depth": "basic",
+            "search_depth": depth,
             "max_results": limit,
         }
+        if depth == "advanced":
+            request_payload["chunks_per_source"] = self.chunks_per_source
         if time_range is not None:
             request_payload["time_range"] = time_range
         async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
@@ -402,6 +464,7 @@ class TavilySearch:
         if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
             raise WebSearchError("Tavily 响应缺少 results 数组")
 
+        logger.debug("Tavily 搜索完成 depth={} query={}", depth, normalized_query[:60])
         results: list[WebSearchResult] = []
         seen_urls: set[str] = set()
         for item in payload["results"]:
@@ -413,6 +476,7 @@ class TavilySearch:
                 allow_relative=False,
             )
             snippet = item.get("content")
+            published_date = item.get("published_date")
             if not isinstance(title, str) or not title.strip() or url is None:
                 continue
             key = _canonical_url(url)
@@ -424,12 +488,168 @@ class TavilySearch:
                     title=" ".join(title.split()),
                     url=url,
                     snippet=" ".join(snippet.split()) if isinstance(snippet, str) else "",
+                    published_date=(
+                        " ".join(published_date.split())
+                        if isinstance(published_date, str)
+                        else ""
+                    ),
                     sources=[self.name],
                 )
             )
             if len(results) >= limit:
                 break
         return results
+
+
+class TavilyExtractor:
+    """基于 Tavily Extract API 的网页正文回退提取器。"""
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        endpoint: str = TAVILY_EXTRACT_URL,
+        timeout_seconds: float = 20.0,
+        max_response_bytes: int = MAX_EXTRACT_RESPONSE_BYTES,
+        max_retries: int = 1,
+        retry_base_delay_seconds: float = 0.5,
+        cache_ttl_seconds: float = 300.0,
+        cache_size: int = 64,
+    ) -> None:
+        if not api_key.strip():
+            raise ValueError("Tavily API Key 不能为空")
+        if cache_ttl_seconds < 0 or cache_size < 0:
+            raise ValueError("提取缓存参数不能为负数")
+        self.api_key = api_key.strip()
+        self.endpoint = endpoint
+        self.timeout_seconds = timeout_seconds
+        self.max_response_bytes = max_response_bytes
+        self.cache_ttl_seconds = cache_ttl_seconds
+        self.cache_size = cache_size
+        self._cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+        self._retry_policy = RetryPolicy(
+            max_retries=max_retries,
+            base_delay_seconds=retry_base_delay_seconds,
+            max_delay_seconds=8.0,
+            jitter_ratio=0.2,
+        )
+
+    @staticmethod
+    def _truncate_markdown(
+        text: str,
+        max_chars: int,
+        focus: str | None = None,
+    ) -> tuple[str, bool]:
+        """按焦点关键词窗口或段落边界截断提取文本，避免超过模型上下文预算。"""
+
+        return extract_focused_markdown(text, focus, max_chars)
+
+    def _cache_get(self, url: str) -> dict[str, Any] | None:
+        if self.cache_ttl_seconds <= 0 or self.cache_size <= 0:
+            return None
+        item = self._cache.get(url)
+        if item is None:
+            return None
+        stored_at, payload = item
+        if time.monotonic() - stored_at > self.cache_ttl_seconds:
+            del self._cache[url]
+            return None
+        self._cache.move_to_end(url)
+        return dict(payload)
+
+    def _cache_put(self, url: str, payload: dict[str, Any]) -> None:
+        if self.cache_ttl_seconds <= 0 or self.cache_size <= 0:
+            return
+        self._cache[url] = (time.monotonic(), dict(payload))
+        self._cache.move_to_end(url)
+        while len(self._cache) > self.cache_size:
+            self._cache.popitem(last=False)
+
+    async def extract(
+        self,
+        url: str,
+        *,
+        max_chars: int = 12000,
+        focus: str | None = None,
+    ) -> dict[str, Any] | None:
+        """提取指定 URL 的清洗正文；失败或无有效正文时返回 None。"""
+
+        cached = self._cache_get(url)
+        if cached is not None:
+            markdown, truncated = self._truncate_markdown(
+                str(cached.get("markdown") or ""),
+                max_chars,
+                focus,
+            )
+            return {
+                "url": str(cached.get("url") or url),
+                "title": str(cached.get("title") or ""),
+                "markdown": markdown,
+                "truncated": truncated,
+                "cached": True,
+            }
+
+        timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
+        request_payload: dict[str, object] = {
+            "api_key": self.api_key,
+            "urls": [url],
+            "extract_depth": "advanced",
+            "format": "markdown",
+        }
+        try:
+            async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
+                body, _ = await _post_with_retries(
+                    session=session,
+                    endpoint=self.endpoint,
+                    backend_name="TavilyExtract",
+                    headers={"Accept": "application/json"},
+                    json_payload=request_payload,
+                    max_response_bytes=self.max_response_bytes,
+                    retry_policy=self._retry_policy,
+                )
+            payload = json.loads(body)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Tavily Extract 提取失败 url={} error={}", url, exc)
+            return None
+
+        if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+            logger.warning("Tavily Extract 响应缺少 results 数组 url={}", url)
+            return None
+
+        for item in payload["results"]:
+            if not isinstance(item, dict):
+                continue
+            raw_content = item.get("raw_content")
+            if not isinstance(raw_content, str):
+                continue
+            title = " ".join(str(item.get("title") or "").split())
+            cleaned = _clean_extracted_markdown(raw_content)
+            if not cleaned:
+                continue
+            if _looks_like_invalid_extracted_page(title, cleaned):
+                logger.info(
+                    "Tavily Extract 返回错误页或验证页，已忽略 url={} title={}",
+                    url,
+                    title,
+                )
+                return None
+            extracted_item = {
+                "url": str(item.get("url") or url),
+                "title": title,
+                "markdown": cleaned,
+            }
+            self._cache_put(url, extracted_item)
+            markdown, truncated = self._truncate_markdown(cleaned, max_chars, focus)
+            return {
+                "url": extracted_item["url"],
+                "title": extracted_item["title"],
+                "markdown": markdown,
+                "truncated": truncated,
+                "cached": False,
+            }
+        return None
 
 
 class MultiBackendSearch:
@@ -498,6 +718,26 @@ class MultiBackendSearch:
         while len(self._cache) > self.cache_size:
             self._cache.popitem(last=False)
 
+    @staticmethod
+    async def _backend_search(
+        backend: SearchBackend,
+        query: str,
+        *,
+        limit: int,
+        time_range: SearchTimeRange | None,
+        secondary: bool,
+    ) -> list[WebSearchResult]:
+        """补充查询对支持深度参数的后端（Tavily）降级为 basic，节省约一半搜索额度。"""
+
+        if secondary and isinstance(backend, TavilySearch):
+            return await backend.search(
+                query,
+                limit=limit,
+                time_range=time_range,
+                search_depth="basic",
+            )
+        return await backend.search(query, limit=limit, time_range=time_range)
+
     async def search(
         self,
         query: str,
@@ -530,6 +770,8 @@ class MultiBackendSearch:
         if cached_response is not None:
             return cached_response.model_copy(update={"cached": True})
 
+        # 向单个后端适当过采样，避免单一高噪域名按 max_per_domain 限流后挤占异源结果。
+        backend_limit = min(10, max(limit, limit + 4))
         requests = [
             (query_index, search_query, backend)
             for query_index, search_query in enumerate(queries, start=1)
@@ -537,12 +779,14 @@ class MultiBackendSearch:
         ]
         outcomes = await asyncio.gather(
             *(
-                backend.search(
+                self._backend_search(
+                    backend,
                     search_query,
-                    limit=limit,
+                    limit=backend_limit,
                     time_range=time_range,
+                    secondary=query_index > 1,
                 )
-                for _, search_query, backend in requests
+                for query_index, search_query, backend in requests
             ),
             return_exceptions=True,
         )
@@ -597,6 +841,9 @@ class MultiBackendSearch:
                     update={
                         "title": entry.result.title or result.title,
                         "snippet": best_snippet,
+                        "published_date": (
+                            entry.result.published_date or result.published_date
+                        ),
                     }
                 )
 
