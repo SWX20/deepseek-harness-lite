@@ -1,5 +1,8 @@
 # DeepSeek Harness Lite
 
+[![CI](https://github.com/SWX20/deepseek-harness-lite/actions/workflows/ci.yml/badge.svg)](https://github.com/SWX20/deepseek-harness-lite/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 一个用于课程实验和求职展示的**简化版 DeepSeek Harness Core + 网页调研 Agent**。
 
 项目不是 DeepSeek 官方 harness 的复制品，而是按公开的 Agent 工程思路自研的最小实现：
@@ -90,6 +93,7 @@ deepseek-harness-lite/
 │       ├── __init__.py
 │       ├── api.py                   # FastAPI 极简接口
 │       ├── cli.py                   # 命令行入口
+│       ├── runner.py                # 非交互式评测 Runner
 │       └── tui.py                   # 交互式终端入口
 ├── examples/
 │   └── mock_demo.py                 # 无 API Key 的完整离线演示
@@ -106,17 +110,27 @@ deepseek-harness-lite/
 │   ├── helpers.py                   # 本地 HTTP 服务与脚本化模型
 │   ├── test_adapter.py
 │   ├── test_agent.py
+│   ├── test_api.py
 │   ├── test_crawler.py
 │   ├── test_end_to_end.py
 │   ├── test_html_extract.py
+│   ├── test_link_check.py
 │   ├── test_presets.py
 │   ├── test_registry.py
+│   ├── test_runner.py
+│   ├── test_search_depth.py
+│   ├── test_session.py
 │   ├── test_storage.py
-│   ├── test_websearch.py
+│   ├── test_tui.py
+│   ├── test_url_guard.py
 │   ├── test_web_fetch_tool.py
-│   └── test_url_guard.py
+│   └── test_websearch.py
 ├── docs/
 │   └── INTERVIEW.md                 # 面试原理与高频问答
+├── .github/
+│   └── workflows/
+│       └── ci.yml                   # GitHub Actions 自动测试
+├── LICENSE
 ├── .env.example
 ├── .gitignore
 ├── pyproject.toml
@@ -672,6 +686,6 @@ pip install mysql-connector-python
 - 配置模板：`.env.example`
 - MySQL 建表：`harness_agent/storage/schema.sql`
 - 启动脚本：`scripts/run_cli.ps1`、`scripts/run_api.ps1`、`scripts/run_tests.ps1` 及 `.sh` 版本
-- 测试示例：`tests/` 下按模块拆分的 14 个测试文件
+- 测试示例：`tests/` 下按模块拆分的 17 个测试文件
 - 部署与测试文档：本 README
 - 面试问答：`docs/INTERVIEW.md`

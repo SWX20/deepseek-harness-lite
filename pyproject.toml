@@ -1,7 +1,7 @@
 # 构建系统声明：使用 setuptools 打包，方便执行 pip install -e . 后直接运行模块。
 [build-system]
 # requires 指定构建阶段需要安装的最小工具集合。
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 # build-backend 指定实际的构建后端。
 build-backend = "setuptools.build_meta"
 
@@ -12,7 +12,22 @@ name = "deepseek-harness-lite"
 # 版本号采用语义化版本，便于后续演示迭代。
 version = "0.1.0"
 # 项目简介会显示在 pip 元数据中。
-description = "A minimal, readable DeepSeek Harness Core with a crawler agent."
+description = "A lightweight DeepSeek harness and web research agent for benchmark evaluation."
+# MIT 许可证允许学习、修改和分发，同时保留版权声明。
+license = "MIT"
+# 将仓库根目录的许可证文件包含在构建产物中。
+license-files = ["LICENSE"]
+# PyPI 分类信息帮助使用者判断适用场景和支持的 Python 版本。
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Framework :: AsyncIO",
+    "Topic :: Internet :: WWW/HTTP",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 # 项目要求 Python 3.10 或更高版本。
 requires-python = ">=3.10"
 # 运行时依赖保持精简，数据库和 Web 框架按需使用。
@@ -31,6 +46,10 @@ dependencies = [
 [project.scripts]
 dsh = "harness_agent.entry.runner:main"
 dsh-tui = "harness_agent.entry.tui:main"
+
+[project.urls]
+Repository = "https://github.com/SWX20/deepseek-harness-lite"
+Issues = "https://github.com/SWX20/deepseek-harness-lite/issues"
 
 # optional-dependencies 中的依赖不会影响核心离线测试。
 [project.optional-dependencies]
