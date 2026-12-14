@@ -10,6 +10,8 @@ mysql-connector-python>=8.3,<10
 # 可选 FastAPI 接口依赖：不启动 HTTP 服务时可以不安装。
 fastapi>=0.110,<1
 uvicorn[standard]>=0.29,<1
+# Starlette/FastAPI 当前测试客户端所需的 HTTP 客户端实现。
+httpx2>=2,<3
 
 # 测试与开发工具：核心测试也支持 python -m unittest，不强依赖 pytest。
 pytest>=8,<9
