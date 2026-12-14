@@ -76,7 +76,8 @@ deepseek-harness-lite/
 │   │   ├── crawler.py               # 异步爬虫核心
 │   │   ├── websearch.py             # DuckDuckGo/Tavily 客户端与融合服务
 │   │   ├── websearch_tool.py        # websearch 工具插件
-│   │   └── web_fetch_tool.py        # web_fetch 工具插件
+│   │   ├── web_fetch_tool.py        # web_fetch 工具插件
+│   │   └── write_file_tool.py       # 文件写入工具插件
 │   ├── storage/
 │   │   ├── __init__.py
 │   │   ├── base.py                  # PageStore 抽象与 PageRecord
@@ -87,6 +88,7 @@ deepseek-harness-lite/
 │   ├── utils/
 │   │   ├── __init__.py
 │   │   ├── html_extract.py          # HTML 清洗与 Markdown 转换
+│   │   ├── link_check.py            # 回答引用链接可用性检查
 │   │   ├── retry.py                 # 指数退避与抖动
 │   │   └── url_guard.py             # URL 规范化、重定向和 SSRF 校验
 │   └── entry/
@@ -154,8 +156,9 @@ deepseek-harness-lite/
         ┌────────────────┼─────────────────┐
         ▼                ▼                 ▼
    ModelAdapter     ToolRegistry      PageStore
-   (DeepSeek/       (crawl_webpage)   (SQLite/MySQL)
-    OpenAI/Mock)
+   (DeepSeek/       (websearch/       (SQLite/MySQL)
+    OpenAI/Mock)     web_fetch/
+                     crawl_webpage)
         │                │                 │
         └────────┬───────┴────────┬────────┘
                  ▼                ▼
@@ -176,7 +179,7 @@ deepseek-harness-lite/
 5. 模型返回一个或多个 `tool_calls` 时，注册中心用 Pydantic 校验参数，并发执行同一批工具调用。
 6. 工具结果按模型请求顺序以 `role=tool` 消息回填，模型进入下一轮决策。
 7. 模型不再请求工具时输出最终答案，任务状态更新为 `completed`。
-8. 全过程写入 `logs/runs/{session_id}.jsonl`，网页正文写入存储。
+8. 全过程写入 `logs/runs/{session_id}.jsonl`；仅 `crawl_webpage` 按配置持久化网页正文。
 
 ### 4.3 分层与解耦
 
