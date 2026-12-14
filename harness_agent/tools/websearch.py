@@ -727,7 +727,7 @@ class MultiBackendSearch:
         time_range: SearchTimeRange | None,
         secondary: bool,
     ) -> list[WebSearchResult]:
-        """补充查询对支持深度参数的后端（Tavily）降级为 basic，节省约一半搜索额度。"""
+        """第 3 条查询对支持深度参数的后端（Tavily）降级为 basic，节省搜索额度。"""
 
         if secondary and isinstance(backend, TavilySearch):
             return await backend.search(
@@ -784,7 +784,7 @@ class MultiBackendSearch:
                     search_query,
                     limit=backend_limit,
                     time_range=time_range,
-                    secondary=query_index > 1,
+                    secondary=query_index > 2,
                 )
                 for query_index, search_query, backend in requests
             ),

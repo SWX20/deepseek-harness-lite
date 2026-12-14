@@ -34,7 +34,7 @@ class WebSearchArgs(BaseModel):
         default=6,
         ge=1,
         le=10,
-        description="合并后最多返回的结果数",
+        description="合并后最多返回的结果数，常规检索保持默认 6 即可",
     )
     time_range: SearchTimeRange | None = Field(
         default=None,
@@ -320,7 +320,7 @@ async def websearch(args: WebSearchArgs, context: ToolContext) -> ToolResult:
     if response.results:
         formatted_results = []
         for index, result in enumerate(response.results, start=1):
-            snippet_budget = 1200 if index <= 5 else 750
+            snippet_budget = 950 if index <= 3 else (600 if index <= 6 else 400)
             snippet = _clean_search_snippet(result.snippet or "", max_chars=snippet_budget)
             source_names = "、".join(result.sources) or "未知"
             published_line = (

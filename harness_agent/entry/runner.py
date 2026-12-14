@@ -18,7 +18,7 @@ from harness_agent.config import load_settings
 _ATTACHMENT_LINK = re.compile(r"!?\[(附件\s*\d+)\]\(([^)]+)\)")
 _MAX_TRACE_BYTES = 4 * 1024 * 1024
 _MAX_ANSWER_BYTES = 1024 * 1024
-_MAX_SINGLE_TOOL_RESULT_CHARS = 120_000
+_MAX_SINGLE_TOOL_RESULT_CHARS = 18_000
 _TRACE_TRUNCATED_SUFFIX = "\n...[轨迹记录已截断]"
 
 
@@ -131,6 +131,9 @@ class RunnerTraceRecorder:
         if role != "tool":
             record["content"] = self._clean(content)
         record.update(self._clean(fields))
+        # end_time 在进入 _write 前计算，极端情况下可能早于本次记录时间。
+        if isinstance(record.get("end_time"), int) and record["end_time"] < record["time"]:
+            record["end_time"] = record["time"]
 
         if role == "tool" and isinstance(record.get("result"), str):
             result_text = record["result"]
@@ -282,19 +285,24 @@ async def _run(args: argparse.Namespace) -> int:
             "llm_provider": "openai_compatible",
             "openai_compatible_base_url": args.baseurl.rstrip("/"),
             "openai_compatible_api_key": credential,
-            "llm_max_tokens": max(base_settings.llm_max_tokens, 4096),
+            "llm_max_tokens": min(max(base_settings.llm_max_tokens, 1536), 2048),
             "llm_timeout_seconds": max(base_settings.llm_timeout_seconds, 100.0),
             "llm_max_retries": min(base_settings.llm_max_retries, 1),
             "crawler_max_chars": max(base_settings.crawler_max_chars, 12000),
             "websearch_prefetch_results": min(base_settings.websearch_prefetch_results, 1),
             "websearch_prefetch_max_chars": min(base_settings.websearch_prefetch_max_chars, 2000),
-            "agent_max_context_chars": min(base_settings.agent_max_context_chars, 40000),
-            "agent_max_search_calls": max(base_settings.agent_max_search_calls, 4),
+            "agent_max_context_chars": min(base_settings.agent_max_context_chars, 32000),
+            "agent_max_search_calls": max(base_settings.agent_max_search_calls, 5),
+            "agent_max_fetch_calls": min(base_settings.agent_max_fetch_calls, 2),
             "agent_max_steps": max(base_settings.agent_max_steps, 8),
             "agent_timeout_seconds": max(base_settings.agent_timeout_seconds, 240.0),
             "tool_preset": "runner",
-            "agent_verify_answers": False,
-            "agent_verify_min_tool_calls": 4,
+            "agent_verify_answers": True,
+            "agent_verify_min_tool_calls": 1,
+            "agent_verify_min_chars": min(
+                base_settings.agent_verify_min_chars,
+                80,
+            ),
             "agent_verify_links": False,
         }
     )
@@ -310,6 +318,9 @@ async def _run(args: argparse.Namespace) -> int:
             settings,
             initialize_storage=False,
             log_redact_values=(credential,),
+        )
+        runtime.agent.config = runtime.agent.config.model_copy(
+            update={"max_searches_per_turn": 1}
         )
         runtime.agent.services["runner_working_dir"] = Path.cwd()
         runtime.agent.services["runner_outputs"] = []

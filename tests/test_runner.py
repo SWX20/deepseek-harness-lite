@@ -353,6 +353,24 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             ]
             self.assertEqual(len(records_after), 3)
 
+    async def test_runner_trace_recorder_clamps_tool_end_time(self) -> None:
+        """工具结束时间早于记录时间时应自动校正，避免平台判定轨迹格式错误。"""
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            trace_path = Path(temp_dir) / "trace-time.jsonl"
+            recorder = RunnerTraceRecorder(trace_path, "", {})
+            recorder._write(
+                "tool",
+                "ok",
+                name="web_fetch",
+                arguments={},
+                result="ok",
+                end_time=0,
+            )
+            record = json.loads(trace_path.read_text(encoding="utf-8").strip())
+
+        self.assertEqual(record["end_time"], record["time"])
+
 
 if __name__ == "__main__":
     unittest.main()

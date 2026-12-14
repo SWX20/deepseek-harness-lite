@@ -1,4 +1,4 @@
-"""补充查询降级为 basic 深度的单元测试。"""
+"""多查询搜索深度选择的单元测试。"""
 
 from types import SimpleNamespace
 import unittest
@@ -30,13 +30,17 @@ class _RecordingTavily(TavilySearch):
 
 
 class SecondaryDepthTests(unittest.IsolatedAsyncioTestCase):
-    async def test_additional_queries_use_basic_depth(self) -> None:
+    async def test_first_additional_query_uses_advanced_and_second_uses_basic_depth(
+        self,
+    ) -> None:
+        """主查询和首个补充查询使用 advanced，第二条补充查询降级为 basic。"""
+
         backend = _RecordingTavily()
         search = MultiBackendSearch([backend], cache_ttl_seconds=0)
         await search.search("主查询", limit=3, additional_queries=["补充一", "补充二"])
         depths = dict(backend.calls)
         self.assertEqual(depths["主查询"], "advanced")
-        self.assertEqual(depths["补充一"], "basic")
+        self.assertEqual(depths["补充一"], "advanced")
         self.assertEqual(depths["补充二"], "basic")
 
     async def test_websearch_skips_extractor_fallback_when_snippet_already_rich(self) -> None:

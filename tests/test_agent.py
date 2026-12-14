@@ -46,6 +46,19 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("没有来源支持的结论", DEFAULT_SYSTEM_PROMPT)
         self.assertIn("多源存在冲突时", DEFAULT_SYSTEM_PROMPT)
         self.assertIn("中性关键词", DEFAULT_SYSTEM_PROMPT)
+        self.assertIn("题目指定的事实字段", DEFAULT_SYSTEM_PROMPT)
+        self.assertIn("标准取值", DEFAULT_SYSTEM_PROMPT)
+        self.assertIn("首句只回答主实体的该属性", DEFAULT_SYSTEM_PROMPT)
+        self.assertIn("完整组合”还是“某个子概念", DEFAULT_SYSTEM_PROMPT)
+        self.assertIn("学历先给高中/大专/学士/硕士/博士层级", DEFAULT_SYSTEM_PROMPT)
+        self.assertIn("严格遵循题目要求的输出格式和长度", DEFAULT_SYSTEM_PROMPT)
+
+    def test_default_searches_per_turn_matches_prompt(self) -> None:
+        """默认单轮搜索上限应与系统提示词一致。"""
+
+        config = AgentConfig()
+        self.assertEqual(config.max_searches_per_turn, 1)
+        self.assertIn("每轮最多 1 次 websearch", DEFAULT_SYSTEM_PROMPT)
 
     async def test_agent_executes_websearch_and_web_fetch_concurrently(self) -> None:
         """模型同一轮请求搜索和抓取时，两项工具应并发执行。"""
@@ -299,6 +312,7 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
                     max_steps=3,
                     timeout_seconds=5,
                     max_search_calls=2,
+                    max_searches_per_turn=5,
                 ),
             )
             result = await agent.run("执行三次搜索")
@@ -323,7 +337,12 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
 
         @registry.tool(name="websearch")
         async def websearch_tool(args: AddArgs, context: ToolContext) -> ToolResult:
-            return ToolResult(content="source evidence")
+            return ToolResult(
+                content=(
+                    "source evidence\nhttps://example.org/source\n"
+                    + "甲" * 30_000
+                )
+            )
 
         adapter = ScriptedModelAdapter(
             [
@@ -333,7 +352,10 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
                     ],
                     finish_reason="tool_calls",
                 ),
-                ModelResponse(content="草稿回答，包含需要核验的事实。", finish_reason="stop"),
+                ModelResponse(
+                    content="草稿回答，包含需要核验的事实。" + "乙" * 500,
+                    finish_reason="stop",
+                ),
                 ModelResponse(content="核验后的最终回答。", finish_reason="stop"),
             ]
         )
@@ -357,7 +379,20 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.iterations, 3)
         self.assertEqual(adapter.requests[2].tools, [])
         self.assertIn("事实核验", adapter.requests[2].messages[-1].content)
+        self.assertIn("答题契约核对", adapter.requests[2].messages[-1].content)
+        self.assertIn("每个要求字段", adapter.requests[2].messages[-1].content)
+        self.assertIn("首句必须先给该唯一主答案", adapter.requests[2].messages[-1].content)
+        self.assertIn("完整组合还是单个子概念", adapter.requests[2].messages[-1].content)
+        self.assertIn("删除依据、URL、候选对比", adapter.requests[2].messages[-1].content)
         self.assertIn("不要新增任何 URL", adapter.requests[2].messages[-1].content)
+        verification_text = "\n".join(
+            message.content or "" for message in adapter.requests[2].messages
+        )
+        self.assertIn("https://example.org/source", verification_text)
+        self.assertLessEqual(
+            Agent._context_size(adapter.requests[2].messages),
+            26_000,
+        )
 
     async def test_agent_run_turn_preserves_conversation_history(self) -> None:
         """交互式聊天的后续轮次保留之前的用户和助手消息。"""
@@ -1042,6 +1077,61 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(result.success)
         self.assertIn("关键证据条目 A", result.answer)
+
+    async def test_max_searches_per_turn_preserves_budget_for_second_stage_search(self) -> None:
+        """单轮并发搜索上限触发时不应扣减总预算，下一轮仍可继续二阶段搜索。"""
+
+        registry = ToolRegistry()
+        executed_queries: list[int] = []
+
+        @registry.tool(name="websearch")
+        async def websearch_tool(args: AddArgs, context: ToolContext) -> ToolResult:
+            executed_queries.append(args.a)
+            return ToolResult(content=f"结果:{args.a}")
+
+        adapter = ScriptedModelAdapter(
+            [
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(id="s1", name="websearch", arguments={"a": 1, "b": 0}),
+                        ToolCall(id="s2", name="websearch", arguments={"a": 2, "b": 0}),
+                    ],
+                    finish_reason="tool_calls",
+                ),
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(id="s3", name="websearch", arguments={"a": 3, "b": 0}),
+                    ],
+                    finish_reason="tool_calls",
+                ),
+                ModelResponse(content="二阶段检索完成。", finish_reason="stop"),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            agent = Agent(
+                adapter=adapter,
+                registry=registry,
+                sessions=SessionManager(),
+                trace_factory=lambda sid: TraceRecorder(temp_dir, sid),
+                config=AgentConfig(
+                    max_steps=4,
+                    timeout_seconds=5,
+                    max_search_calls=2,
+                    max_searches_per_turn=1,
+                ),
+            )
+            result = await agent.run("测试分阶段搜索预算保留")
+
+        self.assertTrue(result.success)
+        self.assertEqual(executed_queries, [1, 3])
+        self.assertEqual([spec.name for spec in adapter.requests[1].tools], ["websearch"])
+        session = await agent.sessions.get(result.session_id)
+        self.assertIsNotNone(session)
+        deferred = [
+            record for record in session.tool_history if "TOOL_DEFERRED" in record.content
+        ]
+        self.assertEqual(len(deferred), 1)
+        self.assertIn("单轮最多执行 1 次 websearch", deferred[0].content)
 
     def _assert_tool_calls_paired(self, messages) -> None:
         """断言每条 assistant 工具调用后面都有对应 tool 消息。"""
