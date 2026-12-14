@@ -42,7 +42,7 @@ Session 和 tracing 负责“可回放”，存储层负责“把结果留下来
 - 会话管理：任务和 CLI 多轮聊天使用独立 `session_id`，保存对话上下文和工具轨迹。
 - 日志追踪：应用日志 `logs/app.log`，每任务独立 `logs/runs/{session_id}.jsonl`。
 - 持久化：默认 SQLite，支持 MySQL 连接池和 UPSERT 建表脚本。
-- 入口：交互式终端 TUI、命令行 CLI，可选 FastAPI 极简接口。
+- 入口：面试演示网页、交互式终端 TUI、命令行 CLI 和 FastAPI 接口。
 - Runner：使用 `dsh --baseurl <地址> --key <凭据> prompt "<完整提示词>"` 执行单题并输出标记包裹的 JSON 结果和绝对路径 JSONL trace；脱敏调试轨迹另外保存在 `HARNESS_BENCH_HOME/debug-traces`（默认 `~/.harness-bench/runner/debug-traces`）；原交互式终端命令为 `dsh-tui`。
 - 测试：标准库 `unittest`，无需 pytest 也能运行。
 
@@ -97,6 +97,11 @@ deepseek-harness-lite/
 │       ├── cli.py                   # 命令行入口
 │       ├── runner.py                # 非交互式评测 Runner
 │       └── tui.py                   # 交互式终端入口
+│   └── web/
+│       ├── demo.html                # 面试演示页面
+│       ├── demo.css                 # 页面样式
+│       ├── demo.js                  # 事件流与页面交互
+│       └── sample.html              # 可被 Agent 抓取的内置样例
 ├── examples/
 │   └── mock_demo.py                 # 无 API Key 的完整离线演示
 ├── scripts/
@@ -105,6 +110,8 @@ deepseek-harness-lite/
 │   ├── run_api.sh
 │   ├── run_cli.ps1
 │   ├── run_cli.sh
+│   ├── run_demo.ps1
+│   ├── run_demo.sh
 │   ├── run_tests.ps1
 │   └── run_tests.sh
 ├── tests/
@@ -383,6 +390,37 @@ curl http://127.0.0.1:8080/sessions/你的session_id
 `/tasks` 返回结构化的 `AgentRunResult`；任务失败时 HTTP 仍为 200，调用方应检查
 `success` 字段。`/sessions/{id}` 默认只返回会话元数据和工具摘要，加上
 `?include_content=true` 才返回完整消息与正文。会话仍保存在进程内存，进程重启后会丢失。
+
+### 6.4 面试演示页
+
+默认以 Mock 稳定模式启动，不需要 API Key：
+
+```powershell
+.\scripts\run_demo.ps1
+```
+
+Linux/macOS：
+
+```bash
+./scripts/run_demo.sh
+```
+
+打开 `http://127.0.0.1:8080/demo`。内置样例会真实执行网页抓取、HTML 清洗、
+SQLite 持久化、工具回填和 JSONL tracing，并在页面实时显示模型轮次、工具耗时、
+最终回答和来源。
+
+使用真实 DeepSeek：
+
+```powershell
+.\scripts\run_demo.ps1 -Real
+```
+
+也可以在启动前设置 `LLM_PROVIDER=deepseek`。配置 `API_AUTH_TOKEN` 后，页面右上角
+的凭证按钮用于保存当前浏览器会话内的 Token。服务启动后，根路径 `/` 会自动跳转到
+`/demo`，`/demo/sample` 提供内置文章页。
+
+远程服务器展示时，需要显式设置 `API_HOST=0.0.0.0`，并同时配置
+`API_AUTH_TOKEN`，避免公开的 Demo 执行接口被未授权调用。
 
 ## 7. 测试教程
 
@@ -688,7 +726,7 @@ pip install mysql-connector-python
 - 依赖：`requirements.txt`、`pyproject.toml`
 - 配置模板：`.env.example`
 - MySQL 建表：`harness_agent/storage/schema.sql`
-- 启动脚本：`scripts/run_cli.ps1`、`scripts/run_api.ps1`、`scripts/run_tests.ps1` 及 `.sh` 版本
+- 启动脚本：`scripts/run_cli.ps1`、`scripts/run_api.ps1`、`scripts/run_demo.ps1`、`scripts/run_tests.ps1` 及 `.sh` 版本
 - 测试示例：`tests/` 下按模块拆分的 17 个测试文件
 - 部署与测试文档：本 README
 - 面试问答：`docs/INTERVIEW.md`

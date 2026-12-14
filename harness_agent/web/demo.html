@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>DeepSeek Harness Lite | Research Demo</title>
+  <link rel="stylesheet" href="/demo-assets/demo.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <a class="brand" href="/demo" aria-label="DeepSeek Harness Lite Demo">
+        <span class="brand-mark" aria-hidden="true">DH</span>
+        <span class="brand-copy">
+          <strong>DeepSeek Harness Lite</strong>
+          <small>Research agent console</small>
+        </span>
+      </a>
+
+      <div class="status-cluster">
+        <span class="status-chip" id="connectionStatus">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span>连接中</span>
+        </span>
+        <span class="status-chip status-chip-muted" id="providerStatus">等待配置</span>
+        <button class="icon-button" id="authToggle" type="button" title="API 凭证" aria-expanded="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="7.5" cy="15.5" r="4.5"></circle>
+            <path d="m21 2-9.6 9.6"></path>
+            <path d="m15.5 7.5 3 3L22 7l-3-3"></path>
+          </svg>
+          <span class="sr-only">API 凭证</span>
+        </button>
+      </div>
+    </header>
+
+    <aside class="auth-panel" id="authPanel" hidden>
+      <label for="apiToken">API Token</label>
+      <div class="auth-row">
+        <input id="apiToken" type="password" autocomplete="off" placeholder="API_AUTH_TOKEN">
+        <button class="secondary-button" id="saveToken" type="button">保存</button>
+      </div>
+    </aside>
+
+    <main class="workspace">
+      <section class="run-pane" aria-labelledby="runHeading">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">RUN CONFIGURATION</p>
+            <h1 id="runHeading">Research task</h1>
+          </div>
+          <span class="mode-badge" id="modeBadge">Detecting</span>
+        </div>
+
+        <div class="preset-list" aria-label="演示任务">
+          <button class="preset is-active" type="button" data-provider="any" data-sample="true"
+            data-task="提炼研究问题、三条关键发现与最终结论。必须给出来源 URL。">
+            <span class="preset-index">01</span>
+            <span class="preset-copy">
+              <strong>内置文章全链路</strong>
+              <small>抓取、清洗、存储与 Tracing</small>
+            </span>
+          </button>
+          <button class="preset" type="button" data-provider="real"
+            data-task="调研 2025 至 2026 年企业级 AI Agent 的典型落地场景，按行业归纳三类场景，并给出至少三个可访问来源。">
+            <span class="preset-index">02</span>
+            <span class="preset-copy">
+              <strong>Agent 企业应用</strong>
+              <small>多源搜索、行业归纳与来源核验</small>
+            </span>
+          </button>
+          <button class="preset" type="button" data-provider="real"
+            data-task="比较 DeepSeek-V3 与 DeepSeek-R1 的定位、能力差异和适用场景，给出至少三个可访问来源。">
+            <span class="preset-index">03</span>
+            <span class="preset-copy">
+              <strong>模型能力对比</strong>
+              <small>长尾检索、事实核验与结构化回答</small>
+            </span>
+          </button>
+        </div>
+
+        <label class="field-label" for="taskInput">任务描述</label>
+        <textarea id="taskInput" rows="8" spellcheck="false"></textarea>
+
+        <div class="run-actions">
+          <button class="run-button" id="runButton" type="button">
+            <span class="run-icon" aria-hidden="true"></span>
+            <span id="runButtonLabel">运行调研</span>
+          </button>
+          <span class="keyboard-hint">Ctrl + Enter</span>
+        </div>
+
+        <div class="run-status" id="runStatus" role="status" aria-live="polite">
+          等待运行
+        </div>
+      </section>
+
+      <section class="trace-pane" aria-labelledby="traceHeading">
+        <div class="section-heading trace-heading">
+          <div>
+            <p class="eyebrow">EXECUTION TRACE</p>
+            <h2 id="traceHeading">Agent activity</h2>
+          </div>
+          <span class="live-indicator" id="liveIndicator">
+            <span aria-hidden="true"></span>
+            Idle
+          </span>
+        </div>
+
+        <dl class="metrics" aria-label="运行指标">
+          <div>
+            <dt>模型轮次</dt>
+            <dd id="metricIterations">—</dd>
+          </div>
+          <div>
+            <dt>工具调用</dt>
+            <dd id="metricTools">—</dd>
+          </div>
+          <div>
+            <dt>总耗时</dt>
+            <dd id="metricElapsed">—</dd>
+          </div>
+          <div>
+            <dt>状态</dt>
+            <dd id="metricState">Ready</dd>
+          </div>
+        </dl>
+
+        <div class="timeline-wrap">
+          <div class="timeline" id="timeline" aria-live="polite">
+            <div class="empty-trace" id="emptyTrace">
+              <span class="empty-mark" aria-hidden="true">
+                <svg viewBox="0 0 24 24">
+                  <path d="M8 6h8"></path>
+                  <path d="M8 12h8"></path>
+                  <path d="M8 18h5"></path>
+                  <circle cx="4" cy="6" r="1"></circle>
+                  <circle cx="4" cy="12" r="1"></circle>
+                  <circle cx="4" cy="18" r="1"></circle>
+                </svg>
+              </span>
+              <strong>等待 Agent 事件</strong>
+              <p>工具调用和模型轮次会实时显示在这里。</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="answer-pane" aria-labelledby="answerHeading">
+        <div class="section-heading answer-heading">
+          <div>
+            <p class="eyebrow">FINAL OUTPUT</p>
+            <h2 id="answerHeading">Research result</h2>
+          </div>
+          <button class="icon-button copy-button" id="copyTrace" type="button" title="复制 Trace ID" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <rect width="14" height="14" x="8" y="8" rx="2"></rect>
+              <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path>
+            </svg>
+            <span class="sr-only">复制 Trace ID</span>
+          </button>
+        </div>
+
+        <div class="answer-scroll">
+          <div class="answer-empty" id="answerEmpty">
+            <span class="answer-empty-line" aria-hidden="true"></span>
+            <strong>尚无结果</strong>
+            <p>完成一次任务后，最终回答和来源会显示在这里。</p>
+          </div>
+          <div id="answerContent" hidden>
+            <div class="result-banner" id="resultBanner">
+              <span class="result-state" id="resultState">Completed</span>
+              <span id="traceSnippet">Trace —</span>
+            </div>
+            <article class="answer-text" id="answerText"></article>
+            <section class="sources-section" id="sourcesSection" hidden>
+              <div class="sources-heading">
+                <h3>Sources</h3>
+                <span id="sourceCount">0</span>
+              </div>
+              <div class="source-list" id="sourceList"></div>
+            </section>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/demo-assets/demo.js" defer></script>
+</body>
+</html>

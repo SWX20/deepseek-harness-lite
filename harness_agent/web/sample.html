@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>边缘 AI 推理平台选型：2026 Q1 评估摘要</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      color: #17201c;
+      background: #f4f6f3;
+    }
+    body {
+      margin: 0;
+      line-height: 1.75;
+    }
+    nav {
+      padding: 12px 20px;
+      background: #17201c;
+      color: #fff;
+      font-size: 13px;
+    }
+    main {
+      width: min(820px, calc(100% - 32px));
+      margin: 32px auto;
+      padding: 32px;
+      background: #fff;
+      border: 1px solid #d9e0db;
+      border-radius: 8px;
+    }
+    h1 {
+      margin-top: 0;
+      font-size: 30px;
+      line-height: 1.25;
+    }
+    h2 {
+      margin-top: 30px;
+      font-size: 20px;
+    }
+    .meta {
+      color: #65716b;
+      font-size: 13px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 18px 0;
+      font-size: 13px;
+    }
+    th,
+    td {
+      padding: 8px 10px;
+      border: 1px solid #d9e0db;
+      text-align: left;
+    }
+    th {
+      background: #eef2ee;
+    }
+    .highlight {
+      padding: 12px 14px;
+      border-left: 3px solid #0f766e;
+      background: #dff3ef;
+    }
+    footer {
+      padding: 24px;
+      color: #65716b;
+      text-align: center;
+      font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+  <nav>首页 | 技术文档 | 选型报告 | 关于我们</nav>
+  <main>
+    <article>
+      <h1>边缘 AI 推理平台选型：2026 Q1 评估摘要</h1>
+      <p class="meta">项目内置演示样例 · 更新时间 2026-03-18 · 示例数据</p>
+
+      <p class="highlight">
+        本页用于演示 Agent 的网页读取、正文清洗、工具回填、SQLite 持久化和
+        JSONL Tracing 全链路，不代表任何真实企业采购结论。
+      </p>
+
+      <h2>研究问题</h2>
+      <p>
+        当企业需要在工厂质检、门店视频分析和离线文档处理三类场景部署推理服务时，
+        应优先选择统一 GPU 集群、边缘盒子还是混合部署架构？核心约束包括单节点功耗、
+        推理延迟、模型更新频率和运维复杂度。
+      </p>
+
+      <h2>三条关键发现</h2>
+      <ol>
+        <li>
+          <strong>工厂质检适合边缘部署。</strong>
+          图像数据不出厂区，端到端延迟可稳定控制在 80 毫秒以内，同时减少上行带宽成本。
+        </li>
+        <li>
+          <strong>门店视频分析更适合混合架构。</strong>
+          门店侧只保留轻量检测模型，跨店模型训练和审核集中在云端，兼顾隐私与统一运维。
+        </li>
+        <li>
+          <strong>离线文档处理优先统一 GPU 池。</strong>
+          文档批量任务具有明显波峰波谷，集中调度比分散部署更容易控制利用率。
+        </li>
+      </ol>
+
+      <h2>评估数据</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>方案</th>
+            <th>平均延迟</th>
+            <th>单节点功耗</th>
+            <th>主要风险</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>统一 GPU 池</td>
+            <td>120 ms</td>
+            <td>650 W</td>
+            <td>网络中断影响所有门店</td>
+          </tr>
+          <tr>
+            <td>全边缘部署</td>
+            <td>55 ms</td>
+            <td>90 W</td>
+            <td>模型版本和节点运维成本高</td>
+          </tr>
+          <tr>
+            <td>混合架构</td>
+            <td>70 ms</td>
+            <td>140 W</td>
+            <td>需要明确云端与边缘职责边界</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>最终结论</h2>
+      <p>
+        对延迟敏感且数据不能离开现场的任务采用边缘推理；需要跨节点训练、审核和灰度发布的
+        能力放入云端；通过统一模型注册、指标采集和回滚机制降低混合架构的运维复杂度。
+      </p>
+    </article>
+  </main>
+  <footer>演示页脚内容不应进入 Agent 的正文摘要。</footer>
+</body>
+</html>

@@ -65,3 +65,7 @@ dev = ["pytest>=8,<9"]
 # include 明确限制打包范围，避免把 tests 和 scripts 当成运行时包。
 include = ["harness_agent*"]
 
+# Web Demo 使用无构建步骤的静态文件，安装 wheel 时也需要一并打包。
+[tool.setuptools.package-data]
+harness_agent = ["web/*.html", "web/*.css", "web/*.js"]
+

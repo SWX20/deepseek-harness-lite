@@ -6,17 +6,22 @@
 
 # asyncio 提供异步锁，避免多个任务同时写文件导致 JSONL 行交错。
 import asyncio
+# inspect 判断事件监听器是否返回可等待对象。
+import inspect
 # json 用于序列化 tracing 事件。
 import json
 # re 用于把不安全的 session_id 字符替换成下划线。
 import re
 # datetime 和 timezone 生成带时区的时间戳。
 from datetime import datetime, timezone
-# Any 表示事件负载结构随事件类型变化。
-from typing import Any
+# Any 表示事件负载结构随事件类型变化；Awaitable/Callable 描述事件监听器。
+from typing import Any, Awaitable, Callable
 
 # logger 是 loguru 的全局日志对象。
 from loguru import logger
+
+
+TraceEventSink = Callable[[dict[str, Any]], Awaitable[None] | None]
 
 
 def utc_now_iso() -> str:
@@ -84,10 +89,12 @@ def _redact(value: Any, *, key: str = "") -> Any:
 
     # 字段名命中敏感关键词时直接返回占位符，不保留原文。
     sensitive_words = ("api_key", "apikey", "authorization", "secret", "password", "token")
+    # token 用量和 max_tokens 是运行指标，不属于凭据。
+    token_metrics = {"prompt_tokens", "completion_tokens", "total_tokens", "max_tokens"}
     # key 统一转小写后比较，覆盖不同命名风格。
     lowered = key.lower()
     # 只要字段名包含敏感词就遮蔽，宁可多遮蔽也不要泄露密钥。
-    if any(word in lowered for word in sensitive_words):
+    if lowered not in token_metrics and any(word in lowered for word in sensitive_words):
         # 返回固定占位符，同时保留“此处有值”的信息。
         return "***REDACTED***"
     # 字典需要递归处理每个键值对。
@@ -115,6 +122,7 @@ class TraceRecorder:
         session_id: str,
         *,
         redact_values: tuple[str, ...] = (),
+        event_sink: TraceEventSink | None = None,
     ) -> None:
         """创建记录器并确定本次任务日志文件。"""
 
@@ -132,6 +140,8 @@ class TraceRecorder:
         # 文件写入锁保证同一任务的多个协程不会交错写半行。
         self._lock = asyncio.Lock()
         self._redact_values = tuple(value for value in redact_values if value)
+        # Web Demo 等调用方可以订阅事件，而不需要轮询 JSONL 文件。
+        self._event_sink = event_sink
         # 续写对话 tracing 时，从已有文件末尾继续编号。
         if self._path.exists():
             with self._path.open(encoding="utf-8") as trace_file:
@@ -145,6 +155,11 @@ class TraceRecorder:
 
         # 转成字符串方便日志和 JSON 输出。
         return str(self._path)
+
+    def set_event_sink(self, event_sink: TraceEventSink | None) -> None:
+        """为当前任务设置事件监听器。"""
+
+        self._event_sink = event_sink
 
     async def emit(self, event: str, **payload: Any) -> None:
         """追加一条结构化事件。
@@ -174,6 +189,16 @@ class TraceRecorder:
                 for value in self._redact_values:
                     serialized = serialized.replace(value, "***REDACTED***")
                 file.write(serialized + "\n")
+        # 文件落盘后再通知订阅者，监听器故障不能中断 Agent 主流程。
+        event_sink = self._event_sink
+        if event_sink is None:
+            return
+        try:
+            callback_result = event_sink(record)
+            if inspect.isawaitable(callback_result):
+                await callback_result
+        except Exception as exc:
+            logger.warning("Tracing 事件监听器失败 event={} error={}", event, exc)
 
     async def exception(self, exc: BaseException, **context: Any) -> None:
         """记录异常类型、消息和诊断上下文。"""

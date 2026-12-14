@@ -46,8 +46,8 @@ from harness_agent.core.schemas import (
 )
 # 会话管理。
 from harness_agent.core.session import AgentSession, SessionManager, now_utc
-# tracing 记录器。
-from harness_agent.core.tracing import TraceRecorder
+# tracing 记录器与事件监听器。
+from harness_agent.core.tracing import TraceEventSink, TraceRecorder
 # 默认系统提示词：强调精确事实核验、两步实体剥离、双边消歧、时间线把关与长文档焦点定位。
 DEFAULT_SYSTEM_PROMPT = """你是严谨的网页调研 Agent，必须基于工具结果与核实事实作答：
 1. 未指定 URL 时先调 websearch；每轮最多 1 次 websearch（多角度放入最多 2 个 additional_queries，默认 max_results=6），留预算做二阶段深查。
@@ -129,6 +129,7 @@ class Agent:
         task: str,
         *,
         on_text: Callable[[str], None] | None = None,
+        on_event: TraceEventSink | None = None,
     ) -> AgentRunResult:
         """执行一个独立任务并保证返回结构化结果。"""
 
@@ -136,7 +137,12 @@ class Agent:
         if not normalized_task:
             raise ValueError("task 不能为空")
         session = await self.sessions.create(normalized_task)
-        return await self.run_turn(session, normalized_task, on_text=on_text)
+        return await self.run_turn(
+            session,
+            normalized_task,
+            on_text=on_text,
+            on_event=on_event,
+        )
 
     async def run_turn(
         self,
@@ -144,6 +150,7 @@ class Agent:
         user_message: str,
         *,
         on_text: Callable[[str], None] | None = None,
+        on_event: TraceEventSink | None = None,
     ) -> AgentRunResult:
         """在已有会话中执行一轮，保留此前的对话与工具上下文。"""
 
@@ -152,6 +159,10 @@ class Agent:
             raise ValueError("message 不能为空")
 
         tracer = self.trace_factory(session.session_id)
+        # Web Demo 可订阅当前任务的 tracing 事件并实时展示工具流程。
+        set_event_sink = getattr(tracer, "set_event_sink", None)
+        if set_event_sink is not None:
+            set_event_sink(on_event)
         started = time.monotonic()
         deadline = started + self.config.timeout_seconds
         session.status = "running"
