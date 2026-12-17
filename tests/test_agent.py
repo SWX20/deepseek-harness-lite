@@ -276,6 +276,51 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result.success)
         self.assertEqual(result.error["error_code"], "AGENT_MAX_STEPS")
 
+    async def test_agent_retries_when_tool_markup_is_returned_as_text(self) -> None:
+        """模型把工具调用 XML 当正文时应禁用工具再收尾，而不是提交伪答案。"""
+
+        registry = ToolRegistry()
+
+        @registry.tool(name="noop")
+        async def noop(args: AddArgs, context: ToolContext) -> ToolResult:
+            return ToolResult(content="已核实的数据")
+
+        adapter = ScriptedModelAdapter(
+            [
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id="call-1",
+                            name="noop",
+                            arguments={"a": 1, "b": 2},
+                        )
+                    ],
+                    finish_reason="tool_calls",
+                ),
+                ModelResponse(
+                    content=(
+                        '<toolcall><invoke name="websearch">'
+                        '{"query":"错误格式"}</invoke></toolcall>'
+                    ),
+                    finish_reason="stop",
+                ),
+                ModelResponse(content="最终答案是 3。", finish_reason="stop"),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            agent = Agent(
+                adapter=adapter,
+                registry=registry,
+                sessions=SessionManager(),
+                trace_factory=lambda session_id: TraceRecorder(temp_dir, session_id),
+                config=AgentConfig(max_steps=3, timeout_seconds=5),
+            )
+            result = await agent.run("计算并回答")
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.answer, "最终答案是 3。")
+        self.assertEqual(adapter.requests[2].tools, [])
+
     async def test_tool_budget_skips_extra_search_and_forces_answer(self) -> None:
         """超过搜索预算的调用应被跳过，并立即进入强制作答。"""
 

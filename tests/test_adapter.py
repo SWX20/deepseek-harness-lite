@@ -125,6 +125,34 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         )
         await adapter.close()
 
+    async def test_inlined_data_url_image_attachment_uses_vision_format(self) -> None:
+        """内联 data URL 图片也应作为图像块发送，避免模型再次访问临时地址。"""
+
+        adapter = self._adapter()
+        request = ModelRequest(
+            messages=[
+                ChatMessage(
+                    role="user",
+                    content="识别 [附件 1](data:image/png;base64,AAAA)",
+                )
+            ]
+        )
+
+        payload = adapter._build_payload(request, stream=False)
+
+        self.assertEqual(
+            payload["messages"][0]["content"],
+            [
+                {"type": "text", "text": "识别 "},
+                {"type": "text", "text": "附件 1"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,AAAA"},
+                },
+            ],
+        )
+        await adapter.close()
+
     async def test_stream_aggregation(self) -> None:
         """SSE 文本增量可以被聚合为完整响应。"""
 

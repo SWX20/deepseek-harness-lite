@@ -45,7 +45,9 @@ from harness_agent.core.schemas import (
 from harness_agent.utils.retry import RetryPolicy
 
 _IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
-_MARKDOWN_ATTACHMENT_LINK = re.compile(r"(!)?\[([^\]]*)\]\((https?://[^)\s]+)\)")
+_MARKDOWN_ATTACHMENT_LINK = re.compile(
+    r"(!)?\[([^\]]*)\]\(((?:https?://|data:image/)[^)\s]+)\)"
+)
 
 
 class OpenAICompatibleAdapter(ModelAdapter):
@@ -116,7 +118,7 @@ class OpenAICompatibleAdapter(ModelAdapter):
                     is_image = bang == "!" or (
                         "附件" in label
                         and urlsplit(url).path.lower().endswith(_IMAGE_EXTENSIONS)
-                    )
+                    ) or url.startswith("data:image/")
                     if not is_image:
                         continue
                     surrounding_text = message.content[cursor : match.start()]

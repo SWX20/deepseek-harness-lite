@@ -379,9 +379,13 @@ class Agent:
             # 没有工具调用意味着模型给出了最终答案。
             if not response.has_tool_calls:
                 # 空答案属于异常返回：记录告警并尝试禁用工具强制收尾作答，避免直接丢弃已有工具结果。
-                if not response.content or not response.content.strip():
+                if (
+                    not response.content
+                    or not response.content.strip()
+                    or self._looks_like_tool_markup(response.content)
+                ):
                     logger.warning(
-                        "模型返回空答案且未请求工具，尝试无工具收尾作答 iteration={} finish_reason={}",
+                        "模型返回空答案或未解析的工具标记，尝试无工具收尾作答 iteration={} finish_reason={}",
                         iteration,
                         response.finish_reason,
                     )
@@ -606,6 +610,18 @@ class Agent:
                 continue
             specs.append(spec)
         return specs
+
+    @staticmethod
+    def _looks_like_tool_markup(content: str) -> bool:
+        """识别模型误把文本工具调用当成最终答案的情况。"""
+
+        return bool(
+            re.search(
+                r"<tool[_-]?call\b|<invoke\s+name=|<function\s*=",
+                content,
+                flags=re.IGNORECASE,
+            )
+        )
 
     @staticmethod
     def _messages_with_budget_notice(
@@ -1014,9 +1030,13 @@ class Agent:
             usage=response.usage.model_dump(mode="json"),
             streamed=stream_answer,
         )
-        if not response.content or not response.content.strip():
+        if (
+            not response.content
+            or not response.content.strip()
+            or self._looks_like_tool_markup(response.content)
+        ):
             raise AgentMaxStepsError(
-                "工具调用达到上限，模型仍未能给出答案",
+                "工具调用达到上限，模型仍未能给出有效答案",
                 details={
                     "max_steps": self.config.max_steps,
                     "tool_calls": len(session.tool_history),

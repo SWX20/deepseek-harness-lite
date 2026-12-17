@@ -2,15 +2,21 @@
 
 import argparse
 import asyncio
+import base64
 import json
+import mimetypes
 import os
 import re
 import shutil
+import ssl
 import sys
 import time
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
+
+import aiohttp
 
 from harness_agent.bootstrap import Runtime, build_runtime_async
 from harness_agent.config import load_settings
@@ -20,6 +26,7 @@ _MAX_TRACE_BYTES = 4 * 1024 * 1024
 _MAX_ANSWER_BYTES = 1024 * 1024
 _MAX_SINGLE_TOOL_RESULT_CHARS = 18_000
 _TRACE_TRUNCATED_SUFFIX = "\n...[轨迹记录已截断]"
+_MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
 
 
 class RunnerTraceRecorder:
@@ -30,10 +37,13 @@ class RunnerTraceRecorder:
         path: Path,
         credential: str,
         attachment_urls: dict[str, str],
+        data_urls: dict[str, str] | None = None,
     ) -> None:
         self._path = path
         self._credential = credential
         self._attachment_urls = attachment_urls
+        # 内联图片的 data URL 也不能进入调试轨迹，只保留附件标签。
+        self._data_urls = data_urls or {}
         self._sequence = 0
         self._seen_messages: set[str] = set()
         self._system_written = False
@@ -60,6 +70,8 @@ class RunnerTraceRecorder:
             if self._credential:
                 cleaned = cleaned.replace(self._credential, "***REDACTED***")
             for url, label in self._attachment_urls.items():
+                cleaned = cleaned.replace(url, f"[{label}]")
+            for url, label in self._data_urls.items():
                 cleaned = cleaned.replace(url, f"[{label}]")
             return cleaned
         if isinstance(value, dict):
@@ -259,6 +271,68 @@ def _redact(text: str, credential: str) -> str:
     return text.replace(credential, "***REDACTED***") if credential else text
 
 
+def _ssl_context_for_attachments() -> ssl.SSLContext:
+    """优先使用平台注入的临时 CA，避免附件 HTTPS 校验失败。"""
+
+    for env_name in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+        candidate = os.environ.get(env_name, "").strip()
+        if candidate and Path(candidate).is_file():
+            return ssl.create_default_context(cafile=candidate)
+    return ssl.create_default_context()
+
+
+async def _inline_attachments(
+    prompt: str,
+    attachment_urls: dict[str, str],
+) -> tuple[str, dict[str, str]]:
+    """把平台图片下载为 data URL，避免模型服务再次访问临时 HTTPS 地址。"""
+
+    if not attachment_urls:
+        return prompt, {}
+
+    timeout = aiohttp.ClientTimeout(total=20)
+    data_urls: dict[str, str] = {}
+    async with aiohttp.ClientSession(
+        connector=aiohttp.TCPConnector(ssl=_ssl_context_for_attachments()),
+        trust_env=True,
+    ) as session:
+        for url, label in attachment_urls.items():
+            if url.startswith("data:image/"):
+                continue
+            try:
+                async with session.get(url, timeout=timeout) as response:
+                    response.raise_for_status()
+                    content = await response.read()
+                    content_type = (
+                        response.headers.get("Content-Type", "").split(";", 1)[0].strip()
+                    )
+                    if len(content) > _MAX_ATTACHMENT_BYTES:
+                        raise ValueError("附件超过 8 MiB")
+                    if not content_type.startswith("image/"):
+                        content_type = (
+                            mimetypes.guess_type(urlsplit(url).path)[0] or ""
+                        )
+                    if not content_type.startswith("image/"):
+                        raise ValueError("附件不是图片")
+                    encoded = base64.b64encode(content).decode("ascii")
+                    data_url = f"data:{content_type};base64,{encoded}"
+            except Exception as exc:
+                print(
+                    f"[dsh] 附件内联失败，将保留原地址: {exc}",
+                    file=sys.stderr,
+                )
+                continue
+            data_urls[data_url] = label
+            prompt = prompt.replace(
+                f"![{label}]({url})",
+                f"![{label}]({data_url})",
+            ).replace(
+                f"[{label}]({url})",
+                f"[{label}]({data_url})",
+            )
+    return prompt, data_urls
+
+
 async def _run(args: argparse.Namespace) -> int:
     """执行单题任务，按约定输出标记包裹的 JSON 结果并保留调试轨迹。"""
 
@@ -295,7 +369,11 @@ async def _run(args: argparse.Namespace) -> int:
             "agent_max_search_calls": max(base_settings.agent_max_search_calls, 5),
             "agent_max_fetch_calls": min(base_settings.agent_max_fetch_calls, 2),
             "agent_max_steps": max(base_settings.agent_max_steps, 8),
-            "agent_timeout_seconds": max(base_settings.agent_timeout_seconds, 240.0),
+            # 平台单题上限为 180 秒，留出上传和收尾余量。
+            "agent_timeout_seconds": min(
+                max(base_settings.agent_timeout_seconds, 150.0),
+                165.0,
+            ),
             "tool_preset": "runner",
             "agent_verify_answers": True,
             "agent_verify_min_tool_calls": 1,
@@ -324,8 +402,17 @@ async def _run(args: argparse.Namespace) -> int:
         )
         runtime.agent.services["runner_working_dir"] = Path.cwd()
         runtime.agent.services["runner_outputs"] = []
-        runtime.agent.services["runner_attachment_urls"] = set(attachment_urls)
-        tracer = RunnerTraceRecorder(trace_path, credential, attachment_urls)
+        prompt, data_urls = await _inline_attachments(prompt, attachment_urls)
+        runtime.agent.services["runner_attachment_urls"] = {
+            *attachment_urls,
+            *data_urls,
+        }
+        tracer = RunnerTraceRecorder(
+            trace_path,
+            credential,
+            attachment_urls,
+            data_urls=data_urls,
+        )
         runtime.agent.trace_factory = lambda session_id: tracer
         result = await runtime.agent.run(prompt)
         if len(result.answer.encode("utf-8")) > _MAX_ANSWER_BYTES:
