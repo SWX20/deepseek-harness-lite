@@ -6,6 +6,7 @@ from .backends.ddg import DUCKDUCKGO_HTML_URL, parse_duckduckgo_html
 from .backends.firecrawl import FIRECRAWL_SEARCH_URL
 from .backends.tavily import TAVILY_SEARCH_URL
 from .extractors import (
+    ChainedExtractor,
     FIRECRAWL_SCRAPE_URL,
     TAVILY_EXTRACT_URL,
     FirecrawlExtractor,
@@ -39,6 +40,7 @@ __all__ = [
     "FirecrawlSearch",
     "TavilySearch",
     "FirecrawlExtractor",
+    "ChainedExtractor",
     "TavilyExtractor",
     "parse_duckduckgo_html",
     "parse_bing_html",

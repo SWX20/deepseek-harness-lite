@@ -190,7 +190,10 @@ async def web_fetch(args: WebFetchArgs, context: ToolContext) -> ToolResult:
                 ) from exc
             raise
 
-        extractor_name = str(getattr(url_extractor, "name", "tavily_extract"))
+        extractor_name = str(
+            extracted.get("fallback")
+            or getattr(url_extractor, "name", "tavily_extract")
+        )
         logger.info("直连抓取受限，已通过 {} 回退获取正文 url={}", extractor_name, args.url)
         final_url = str(extracted.get("url") or args.url)
         title = str(extracted.get("title") or "")

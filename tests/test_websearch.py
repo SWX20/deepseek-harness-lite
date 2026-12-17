@@ -20,6 +20,7 @@ from harness_agent.core.session import SessionManager
 from harness_agent.core.tracing import TraceRecorder
 from harness_agent.tools.websearch_tool import WebSearchArgs, _clean_search_snippet, websearch
 from harness_agent.tools.websearch import (
+    ChainedExtractor,
     DuckDuckGoSearch,
     FirecrawlExtractor,
     FirecrawlSearch,
@@ -442,6 +443,71 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(result)
         self.assertIn("Layout 8.1.B.a", result["markdown"])
         self.assertEqual(result["title"], "Firecrawl Page")
+
+    async def test_chained_extractor_falls_back_and_closes_all_children(self) -> None:
+        """首个提取器撞上配额熔断后应降级到下一提取器，并关闭全部子提取器。"""
+
+        closed: list[str] = []
+
+        class QuotaExtractor:
+            name = "firecrawl"
+
+            async def extract(
+                self,
+                url: str,
+                *,
+                max_chars: int = 12000,
+                focus: str | None = None,
+            ) -> dict[str, object]:
+                raise WebSearchError(
+                    "Firecrawl 配额熔断",
+                    details={"status_code": 432, "backend_unavailable": True},
+                )
+
+            async def close(self) -> None:
+                closed.append("firecrawl")
+
+        class BackupExtractor:
+            name = "tavily"
+
+            async def extract(
+                self,
+                url: str,
+                *,
+                max_chars: int = 12000,
+                focus: str | None = None,
+            ) -> dict[str, object]:
+                self.used_max_chars = max_chars
+                self.used_focus = focus
+                return {
+                    "url": url,
+                    "title": "Backup Page",
+                    "markdown": "这是 Tavily 回退提取到的正文。",
+                    "truncated": False,
+                    "cached": False,
+                    "fallback": "tavily_extract",
+                }
+
+            async def close(self) -> None:
+                closed.append("tavily")
+
+        backup = BackupExtractor()
+        chain = ChainedExtractor([QuotaExtractor(), backup])
+
+        result = await chain.extract(
+            "https://example.com/quota-page",
+            max_chars=1800,
+            focus="上市开支",
+        )
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result["markdown"], "这是 Tavily 回退提取到的正文。")
+        self.assertEqual(result["fallback"], "tavily_extract")
+        self.assertEqual(backup.used_max_chars, 1800)
+        self.assertEqual(backup.used_focus, "上市开支")
+
+        await chain.close()
+        self.assertEqual(closed, ["firecrawl", "tavily"])
 
     async def test_duckduckgo_retries_503_and_then_succeeds(self) -> None:
         """搜索后端遇到 503 时按 Retry-After 重试。"""

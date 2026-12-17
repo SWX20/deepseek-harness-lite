@@ -322,6 +322,7 @@ class TavilyExtractor:
                 "markdown": markdown,
                 "truncated": truncated,
                 "cached": True,
+                "fallback": "tavily_extract",
             }
 
         request_payload: dict[str, object] = {
@@ -385,6 +386,7 @@ class TavilyExtractor:
                 "markdown": markdown,
                 "truncated": truncated,
                 "cached": False,
+                "fallback": "tavily_extract",
             }
         return None
 
@@ -405,5 +407,92 @@ class TavilyExtractor:
         traceback: object,
     ) -> None:
         """退出异步上下文时关闭连接池。"""
+
+        await self.close()
+
+
+def _extractor_source_name(extractor: object, result: dict[str, Any]) -> str:
+    """优先保留结果中的实际提取来源，缺少时按类型映射。"""
+
+    configured = result.get("fallback")
+    if isinstance(configured, str) and configured:
+        return configured
+    if isinstance(extractor, FirecrawlExtractor):
+        return "firecrawl_scrape"
+    if isinstance(extractor, TavilyExtractor):
+        return "tavily_extract"
+    return str(getattr(extractor, "name", "unknown_extractor"))
+
+
+class ChainedExtractor:
+    """按顺序尝试多个正文提取器，并在前序提取失败时自动降级。"""
+
+    def __init__(self, extractors: list[FirecrawlExtractor | TavilyExtractor]) -> None:
+        if not extractors:
+            raise ValueError("ChainedExtractor 至少需要一个提取器")
+        self.extractors = list(extractors)
+
+    async def extract(
+        self,
+        url: str,
+        *,
+        max_chars: int = 12000,
+        focus: str | None = None,
+    ) -> dict[str, Any] | None:
+        """逐个尝试子提取器，返回首个包含有效正文的结果。"""
+
+        for extractor in self.extractors:
+            label = str(getattr(extractor, "name", extractor.__class__.__name__))
+            try:
+                extracted = await extractor.extract(
+                    url,
+                    max_chars=max_chars,
+                    focus=focus,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "正文回退提取器 {} 失败 url={} error={}，尝试下一个提取器",
+                    label,
+                    url,
+                    exc,
+                )
+                continue
+
+            if not extracted or not extracted.get("markdown"):
+                logger.info(
+                    "正文回退提取器 {} 未返回有效正文 url={}，尝试下一个提取器",
+                    label,
+                    url,
+                )
+                continue
+
+            source_name = _extractor_source_name(extractor, extracted)
+            extracted = dict(extracted)
+            extracted["fallback"] = source_name
+            return extracted
+        return None
+
+    async def close(self) -> None:
+        """关闭所有子提取器。"""
+
+        for extractor in self.extractors:
+            close = getattr(extractor, "close", None)
+            if callable(close):
+                await close()
+
+    async def __aenter__(self) -> "ChainedExtractor":
+        """作为异步上下文使用时返回自身。"""
+
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: object,
+        exc_value: object,
+        traceback: object,
+    ) -> None:
+        """退出异步上下文时关闭全部子提取器。"""
 
         await self.close()

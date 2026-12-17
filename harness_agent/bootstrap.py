@@ -37,6 +37,7 @@ from harness_agent.storage.factory import create_page_store
 from harness_agent.tools.crawler import CrawlService, CrawlerConfig
 from harness_agent.tools.websearch import (
     BingSearch,
+    ChainedExtractor,
     DuckDuckGoSearch,
     FirecrawlExtractor,
     FirecrawlSearch,
@@ -252,7 +253,9 @@ def build_runtime(
     )
     # 按配置创建搜索后端；MultiBackendSearch 负责并发调用和结果融合。
     search_backends: list[SearchBackend] = []
-    url_extractor: TavilyExtractor | FirecrawlExtractor | None = None
+    url_extractors: list[FirecrawlExtractor | TavilyExtractor] = []
+    firecrawl_extractor_added = False
+    tavily_extractor_added = False
     for backend_name in settings.websearch_backend_names:
         if backend_name == "bing":
             search_backends.append(
@@ -279,13 +282,16 @@ def build_runtime(
                     retry_base_delay_seconds=settings.websearch_retry_base_delay_seconds,
                 )
             )
-            if url_extractor is None:
-                url_extractor = FirecrawlExtractor(
-                    api_key=settings.firecrawl_api_key,
-                    timeout_seconds=max(settings.websearch_timeout_seconds, 25.0),
-                    max_retries=1,
-                    retry_base_delay_seconds=settings.websearch_retry_base_delay_seconds,
+            if not firecrawl_extractor_added:
+                url_extractors.append(
+                    FirecrawlExtractor(
+                        api_key=settings.firecrawl_api_key,
+                        timeout_seconds=max(settings.websearch_timeout_seconds, 25.0),
+                        max_retries=1,
+                        retry_base_delay_seconds=settings.websearch_retry_base_delay_seconds,
+                    )
                 )
+                firecrawl_extractor_added = True
         elif backend_name == "tavily":
             search_backends.append(
                 TavilySearch(
@@ -296,14 +302,20 @@ def build_runtime(
                     retry_base_delay_seconds=settings.websearch_retry_base_delay_seconds,
                 )
             )
-            if settings.tavily_api_key:
-                # 启用 Tavily 时同步配置网页正文回退提取器，解决 403/JS 渲染/PDF 读取受限问题。
-                url_extractor = TavilyExtractor(
-                    api_key=settings.tavily_api_key,
-                    timeout_seconds=max(settings.websearch_timeout_seconds, 25.0),
-                    max_retries=1,
-                    retry_base_delay_seconds=settings.websearch_retry_base_delay_seconds,
+            if settings.tavily_api_key and not tavily_extractor_added:
+                url_extractors.append(
+                    TavilyExtractor(
+                        api_key=settings.tavily_api_key,
+                        timeout_seconds=max(settings.websearch_timeout_seconds, 25.0),
+                        max_retries=1,
+                        retry_base_delay_seconds=settings.websearch_retry_base_delay_seconds,
+                    )
                 )
+                tavily_extractor_added = True
+
+    url_extractor: ChainedExtractor | None = (
+        ChainedExtractor(url_extractors) if url_extractors else None
+    )
 
     # 工具服务依赖。
     services: dict[str, Any] = {

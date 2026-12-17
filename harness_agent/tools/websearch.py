@@ -10,6 +10,7 @@ from .search import (
     SearchTimeRange,
     TAVILY_EXTRACT_URL,
     TAVILY_SEARCH_URL,
+    ChainedExtractor,
     MultiBackendSearch,
     SearchBackend,
     WebSearchResponse,
@@ -44,6 +45,7 @@ __all__ = [
     "TavilySearch",
     "FirecrawlExtractor",
     "TavilyExtractor",
+    "ChainedExtractor",
     "parse_bing_html",
     "parse_duckduckgo_html",
 ]
