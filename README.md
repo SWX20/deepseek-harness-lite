@@ -33,7 +33,7 @@ Session 和 tracing 负责“可回放”，存储层负责“把结果留下来
 - 工具注册中心：装饰器注册、`pkgutil + importlib` 自动发现、自动生成 JSON Schema。
 - 工具 preset：按 `TOOL_PRESET` 限制模型可见、可执行的工具集合。
 - Agent 主循环：模型决策 -> 工具调用 -> 结果回填 -> 再决策 -> 最终答案。
-- 网页搜索：Bing、DuckDuckGo HTML、Firecrawl 与可选 Tavily 后端并行搜索，使用 RRF 排名融合、URL 去重并标注来源。
+- 网页搜索：百度千帆 AI、Bing、Firecrawl 与可选 Tavily（DuckDuckGo 保留兼容）后端并行搜索，使用 RRF 排名融合、URL 去重并标注来源。
 - 网页读取：`web_fetch` 复用受 URL 安全策略保护的 crawler，读取指定页面但不持久化。
 - 循环保护：最大模型轮数、单工具超时、整个任务硬超时。
 - 网页爬虫：UA 轮换、请求超时、指数退避重试、逐跳重定向、按域名限速、并发上限。
@@ -74,7 +74,7 @@ deepseek-harness-lite/
 │   │   ├── base.py                  # ToolResult 重导出
 │   │   ├── crawl_tool.py            # crawl_webpage 工具插件
 │   │   ├── crawler.py               # 异步爬虫核心
-│   │   ├── websearch.py             # DuckDuckGo/Tavily 客户端与融合服务
+│   │   ├── websearch.py             # 搜索后端兼容入口与融合服务
 │   │   ├── websearch_tool.py        # websearch 工具插件
 │   │   ├── web_fetch_tool.py        # web_fetch 工具插件
 │   │   └── write_file_tool.py       # 文件写入工具插件
@@ -307,7 +307,8 @@ MYSQL_DATABASE=harness_agent
 `web_fetch` 读取最相关的一条页面，最多尝试一次。每轮请求都会注入当前日期时间，
 时间敏感搜索可按近一天、一周、一个月或一年筛选结果。输入
 `/fetch https://example.com` 请求模型调用 `web_fetch` 读取指定页面。`/reset`
-新建对话，`/help` 查看帮助，`/quit` 退出。搜索默认使用无需 Key 的 DuckDuckGo。
+新建对话，`/help` 查看帮助，`/quit` 退出。搜索默认使用百度千帆 AI 搜索，
+需要在 `.env` 中配置 `BAIDU_SEARCH_API_KEY`。
 TUI 会实时显示模型轮次、工具调用、搜索后端状态、抓取状态和耗时；完整事件仍写入
 `logs/runs/{session_id}.jsonl`。输入、启动配置和最终回答使用自适应宽度的终端卡片显示，
 长回答会按中英文显示宽度自动换行。
@@ -320,7 +321,7 @@ TUI 会实时显示模型轮次、工具调用、搜索后端状态、抓取状�
 输出前还会并发检查回答中的链接，只保留跟随重定向后返回 `2xx/3xx` 的地址；
 失效链接会被移除，回答缺少可用来源时会从已执行的工具结果中补充可访问来源。
 开启链接校验时，TUI 会在校验完成后一次性显示最终回答，避免失效地址先写入终端。
-需要多后端融合时，在 `.env` 中配置 `WEBSEARCH_BACKENDS=bing,duckduckgo,tavily` 和
+需要多后端融合时，在 `.env` 中配置 `WEBSEARCH_BACKENDS=baidu,bing,tavily` 和
 `TAVILY_API_KEY`；后端并行请求，按 Reciprocal Rank Fusion（RRF）融合并按规范化 URL
 去重。宽泛问题会并发执行最多 3 组互补查询，默认合并返回 8 条结果；每个补充查询都会
 对配置的后端发起额外请求。单一请求失败时保留其他结果并标记失败项；所有后端失败会
@@ -518,7 +519,7 @@ python examples/mock_demo.py
 | `SESSION_MAX_COUNT` | `200` | 内存会话数量上限 |
 | `SESSION_TTL_SECONDS` | `7200` | 会话空闲回收时间 |
 | `TOOL_PRESET` | `research` | 启用的工具集合 |
-| `WEBSEARCH_BACKENDS` | `duckduckgo` | 搜索后端列表：`bing`、`duckduckgo`、`firecrawl`、`tavily` |
+| `WEBSEARCH_BACKENDS` | `baidu` | 搜索后端列表：`baidu`、`bing`、`duckduckgo`、`firecrawl`、`tavily` |
 | `TAVILY_API_KEY` | 空 | 启用 Tavily 时必需 |
 | `WEBSEARCH_TIMEOUT_SECONDS` | `15` | 每个搜索后端的独立请求超时 |
 | `WEBSEARCH_MAX_RETRIES` | `2` | 搜索后端 429/5xx/网络错误重试次数 |
@@ -647,7 +648,7 @@ async def search_web(args: SearchArgs, context: ToolContext):
 ## 14. 已知边界
 
 - `CRAWLER_RESPECT_ROBOTS` 当前只是配置预留，尚未真正请求和解析 `robots.txt`。
-- Bing 或 DuckDuckGo HTML 搜索依赖运行环境能访问对应站点；某一后端超时时可配置其他后端作为补充。多后端融合需要同时配置 Tavily API Key，测试时使用本地模拟后端，无需真实外网或 Key。
+- 百度千帆 AI 搜索需要配置 `BAIDU_SEARCH_API_KEY`；Bing 或 DuckDuckGo HTML 依赖运行环境能访问对应站点。某一后端超时时可配置其他后端作为补充，测试时使用本地模拟后端，无需真实外网或 Key。
 - TUI 已接入流式输出，回答会逐字打印；CLI 和 FastAPI 仍使用非流式结果。
 - 会话保存在进程内存，受 `SESSION_MAX_COUNT` 和 `SESSION_TTL_SECONDS` 约束，
   进程重启后 `/sessions/{id}` 无法恢复历史会话。

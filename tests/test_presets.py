@@ -90,6 +90,25 @@ class ToolPresetTests(unittest.IsolatedAsyncioTestCase):
                 tavily_api_key="replace-with-tavily-api-key",
             )
 
+    def test_baidu_backend_requires_api_key(self) -> None:
+        """选择百度后端时必须提供百度搜索 API Key。"""
+
+        with self.assertRaises(ValueError):
+            Settings(
+                llm_provider="mock",
+                websearch_backends="baidu",
+                baidu_api_key="replace-with-your-baidu-search-api-key",
+            )
+
+    def test_baidu_backend_names_are_normalized(self) -> None:
+        settings = Settings(
+            llm_provider="mock",
+            websearch_backends=" Baidu ",
+            baidu_api_key="test-key",
+        )
+
+        self.assertEqual(settings.websearch_backend_names, ("baidu",))
+
     def test_search_backend_names_are_normalized(self) -> None:
         settings = Settings(
             llm_provider="mock",
@@ -146,6 +165,31 @@ class ToolPresetTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await runtime.close()
 
+    async def test_runtime_builds_baidu_search_backend(self) -> None:
+        """Runtime 应按配置创建百度搜索后端。"""
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with patch("harness_agent.bootstrap.configure_logging"):
+                runtime = build_runtime(
+                    Settings(
+                        llm_provider="mock",
+                        websearch_backends="baidu",
+                        baidu_api_key="test-key",
+                        log_dir=Path(temp_dir),
+                    ),
+                    initialize_storage=False,
+                )
+            try:
+                self.assertEqual(
+                    [
+                        backend.name
+                        for backend in runtime.agent.services["websearch"].backends
+                    ],
+                    ["baidu"],
+                )
+            finally:
+                await runtime.close()
+
     def test_runtime_rejects_unknown_preset(self) -> None:
         """Runtime 启动时拒绝未知 preset。"""
 
@@ -155,6 +199,7 @@ class ToolPresetTests(unittest.IsolatedAsyncioTestCase):
                     build_runtime(
                         Settings(
                             llm_provider="mock",
+                            websearch_backends="bing",
                             tool_preset="unknown",
                             log_dir=Path(temp_dir),
                         ),

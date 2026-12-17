@@ -20,6 +20,7 @@ from harness_agent.core.session import SessionManager
 from harness_agent.core.tracing import TraceRecorder
 from harness_agent.tools.websearch_tool import WebSearchArgs, _clean_search_snippet, websearch
 from harness_agent.tools.websearch import (
+    BaiduSearch,
     ChainedExtractor,
     DuckDuckGoSearch,
     FirecrawlExtractor,
@@ -73,12 +74,15 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.received_query: str | None = None
         self.received_time_filter: str | None = None
         self.received_tavily_payload: dict[str, object] | None = None
+        self.received_baidu_payload: dict[str, object] | None = None
+        self.received_baidu_auth: str | None = None
         self.flaky_attempts = 0
         self.missing_attempts = 0
         app = web.Application()
         app.router.add_post("/html/", self.search_handler)
         app.router.add_post("/html/flaky/", self.flaky_handler)
         app.router.add_post("/html/missing/", self.missing_handler)
+        app.router.add_post("/api/baidu", self.baidu_handler)
         app.router.add_post("/api/search", self.tavily_handler)
         app.router.add_post("/api/extract", self.tavily_extract_handler)
         app.router.add_post("/api/firecrawl", self.firecrawl_handler)
@@ -128,6 +132,33 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
                         "content": "Must be filtered.",
                     },
                 ]
+            }
+        )
+
+    async def baidu_handler(self, request: web.Request) -> web.Response:
+        self.received_baidu_payload = await request.json()
+        self.received_baidu_auth = request.headers.get("Authorization")
+        return web.json_response(
+            {
+                "request_id": "baidu-test",
+                "references": [
+                    {
+                        "title": "Baidu Article",
+                        "url": "https://example.com/baidu?utm_source=baidu",
+                        "snippet": "A useful Baidu result.",
+                        "date": "2026-12-17 10:00:00",
+                    },
+                    {
+                        "title": "Invalid URL",
+                        "url": "javascript:alert(1)",
+                        "snippet": "Must be filtered.",
+                    },
+                    {
+                        "title": "Duplicate",
+                        "url": "https://example.com/baidu",
+                        "snippet": "Duplicate result.",
+                    },
+                ],
             }
         )
 
@@ -213,6 +244,37 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.received_query, "example query")
         self.assertEqual(self.received_time_filter, "w")
         self.assertEqual(results[0].url, "https://example.com/article")
+
+    async def test_baidu_posts_query_and_filters_invalid_result_urls(self) -> None:
+        """百度搜索应发送 Bearer 鉴权和千帆请求结构，并保留日期与来源。"""
+
+        service = self.track_client(
+            BaiduSearch(
+                api_key="test-key",
+                endpoint=self.endpoint.replace("/html/", "/api/baidu"),
+                timeout_seconds=2,
+            )
+        )
+
+        results = await service.search(" 南京邮电大学  ", limit=3)
+
+        self.assertEqual(self.received_baidu_auth, "Bearer test-key")
+        self.assertEqual(
+            self.received_baidu_payload["messages"][0]["content"],
+            "南京邮电大学",
+        )
+        self.assertEqual(
+            self.received_baidu_payload["search_source"],
+            "baidu_search_v2",
+        )
+        self.assertEqual(
+            self.received_baidu_payload["resource_type_filter"],
+            [{"type": "web", "top_k": 3}],
+        )
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].sources, ["baidu"])
+        self.assertEqual(results[0].published_date, "2026-12-17 10:00:00")
+        self.assertEqual(results[0].url, "https://example.com/baidu?utm_source=baidu")
 
     async def test_tavily_posts_query_and_filters_invalid_result_urls(self) -> None:
         service = self.track_client(TavilySearch(

@@ -28,6 +28,7 @@ class ApiTests(unittest.TestCase):
     def _settings(self, temp_dir: str) -> Settings:
         return Settings(
             llm_provider="mock",
+            websearch_backends="bing",
             storage_backend="sqlite",
             sqlite_path=Path(temp_dir) / "api.db",
             log_dir=Path(temp_dir) / "logs",

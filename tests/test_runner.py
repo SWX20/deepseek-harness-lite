@@ -98,6 +98,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
                 settings = Settings(
                     llm_model="runner-test",
                     llm_max_retries=0,
+                    websearch_backends="bing",
                     agent_verify_answers=False,
                     agent_verify_links=False,
                     log_dir=log_dir,
