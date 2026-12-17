@@ -7,6 +7,15 @@ from harness_agent.core.session import AgentSession
 from harness_agent.core.tracing import image_data_url_context_cost, redact_data_urls
 
 
+VISUAL_MESSAGE_PREFIX = "![网页图片]("
+
+
+def _is_visual_user_message(message: ChatMessage) -> bool:
+    """视觉补充消息属于当前工具结果的一部分，不应作为历史对话轮次边界。"""
+
+    return bool(message.role == "user" and (message.content or "").startswith(VISUAL_MESSAGE_PREFIX))
+
+
 def compact_websearch_output(content: str, max_chars: int) -> str:
     """结构化折叠 websearch 输出，保留条目标题、日期和来源链接。"""
 
@@ -112,7 +121,11 @@ def compact_earlier_tool_batches(
         return
 
     last_user = max(
-        (index for index, message in enumerate(messages) if message.role == "user"),
+        (
+            index
+            for index, message in enumerate(messages)
+            if message.role == "user" and not _is_visual_user_message(message)
+        ),
         default=-1,
     )
     batches: list[list[int]] = []
@@ -154,7 +167,9 @@ def trim_context(session: AgentSession, *, max_context_chars: int) -> int:
     if context_size(messages) <= max_context_chars:
         return 0
     user_indices = [
-        position for position, message in enumerate(messages) if message.role == "user"
+        position
+        for position, message in enumerate(messages)
+        if message.role == "user" and not _is_visual_user_message(message)
     ]
     if not user_indices:
         return 0

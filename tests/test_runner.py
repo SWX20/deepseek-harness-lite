@@ -241,6 +241,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(credential, trace_text)
                 self.assertNotIn("https://example.org/invoice.png", trace_text)
                 self.assertNotIn(credential, log_text)
+                os.chdir(original_cwd)
         finally:
             os.chdir(original_cwd)
             await server.cleanup()

@@ -60,6 +60,14 @@ BING_HTML = """
 
 
 class WebSearchTests(unittest.IsolatedAsyncioTestCase):
+    def track_client(self, client: object) -> object:
+        """把网络客户端挂到异步清理钩子，避免测试结束时泄漏连接池。"""
+
+        close = getattr(client, "close", None)
+        if callable(close):
+            self.addAsyncCleanup(close)
+        return client
+
     async def asyncSetUp(self) -> None:
         self.received_query: str | None = None
         self.received_time_filter: str | None = None
@@ -197,7 +205,7 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results[0].snippet, "An useful snippet.")
 
     async def test_search_posts_query_and_parses_results(self) -> None:
-        service = DuckDuckGoSearch(endpoint=self.endpoint, timeout_seconds=2)
+        service = self.track_client(DuckDuckGoSearch(endpoint=self.endpoint, timeout_seconds=2))
 
         results = await service.search("  example query  ", limit=3, time_range="week")
 
@@ -206,11 +214,11 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results[0].url, "https://example.com/article")
 
     async def test_tavily_posts_query_and_filters_invalid_result_urls(self) -> None:
-        service = TavilySearch(
+        service = self.track_client(TavilySearch(
             api_key="test-key",
             endpoint=self.endpoint.replace("/html/", "/api/search"),
             timeout_seconds=2,
-        )
+        ))
 
         results = await service.search("  example query  ", limit=3, time_range="month")
 
@@ -222,11 +230,11 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(results[0].url.startswith("https://example.com/"))
 
     async def test_firecrawl_parses_web_results(self) -> None:
-        service = FirecrawlSearch(
+        service = self.track_client(FirecrawlSearch(
             api_key="test-key",
             endpoint=self.endpoint.replace("/html/", "/api/firecrawl"),
             timeout_seconds=2,
-        )
+        ))
 
         results = await service.search("firecrawl query", limit=3)
 
@@ -238,11 +246,11 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
     async def test_firecrawl_time_range_maps_week_to_tbs(self) -> None:
         """Firecrawl v2 应使用 tbs=qdr:w，而不是直接上传 time_range。"""
 
-        service = FirecrawlSearch(
+        service = self.track_client(FirecrawlSearch(
             api_key="test-key",
             endpoint=self.endpoint.replace("/html/", "/api/firecrawl"),
             timeout_seconds=2,
-        )
+        ))
 
         await service.search("firecrawl query", limit=3, time_range="week")
 
@@ -274,7 +282,7 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
                 max_retries=0,
                 retry_base_delay_seconds=0.001,
             )
-            service = MultiBackendSearch([backend], cache_ttl_seconds=0)
+            service = self.track_client(MultiBackendSearch([backend], cache_ttl_seconds=0))
             with self.assertRaises(WebSearchError):
                 await service.search("first quota")
             with self.assertRaises(WebSearchError) as raised:
@@ -335,10 +343,10 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
                 max_retries=2,
                 retry_base_delay_seconds=0.001,
             )
-            service = MultiBackendSearch(
+            service = self.track_client(MultiBackendSearch(
                 [firecrawl, healthy],
                 cache_ttl_seconds=0,
-            )
+            ))
             started = time.monotonic()
             response = await service.search("rate limited query")
             elapsed = time.monotonic() - started
@@ -392,12 +400,12 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         await site.start()
         port = site._server.sockets[0].getsockname()[1]
         try:
-            service = FirecrawlSearch(
+            service = self.track_client(FirecrawlSearch(
                 api_key="test-key",
                 endpoint=f"http://127.0.0.1:{port}/api/firecrawl",
                 timeout_seconds=2,
                 concurrency=1,
-            )
+            ))
             await asyncio.gather(
                 service.search("first query"),
                 service.search("second query"),
@@ -410,7 +418,7 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
     async def test_backend_close_closes_shared_session(self) -> None:
         """各搜索后端应支持关闭延迟创建的连接池。"""
 
-        service = DuckDuckGoSearch(endpoint=self.endpoint, timeout_seconds=2)
+        service = self.track_client(DuckDuckGoSearch(endpoint=self.endpoint, timeout_seconds=2))
         await service.search("example query", limit=3)
         self.assertIsNotNone(service._client._session)
 
@@ -419,11 +427,11 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(service._client._session.closed)
 
     async def test_firecrawl_extractor_returns_focused_markdown(self) -> None:
-        service = FirecrawlExtractor(
+        service = self.track_client(FirecrawlExtractor(
             api_key="test-key",
             endpoint=self.endpoint.replace("/html/", "/api/firecrawl-scrape"),
             timeout_seconds=2,
-        )
+        ))
 
         result = await service.extract(
             "https://example.com/firecrawl-page",
@@ -438,12 +446,12 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
     async def test_duckduckgo_retries_503_and_then_succeeds(self) -> None:
         """搜索后端遇到 503 时按 Retry-After 重试。"""
 
-        service = DuckDuckGoSearch(
+        service = self.track_client(DuckDuckGoSearch(
             endpoint=self.endpoint.replace("/html/", "/html/flaky/"),
             timeout_seconds=2,
             max_retries=2,
             retry_base_delay_seconds=0.001,
-        )
+        ))
 
         results = await service.search("example query", limit=3)
 
@@ -453,12 +461,12 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
     async def test_duckduckgo_does_not_retry_client_errors(self) -> None:
         """404 属于不可重试错误，只请求一次。"""
 
-        service = DuckDuckGoSearch(
+        service = self.track_client(DuckDuckGoSearch(
             endpoint=self.endpoint.replace("/html/", "/html/missing/"),
             timeout_seconds=2,
             max_retries=3,
             retry_base_delay_seconds=0.001,
-        )
+        ))
 
         with self.assertRaises(WebSearchError):
             await service.search("example query", limit=3)
@@ -501,12 +509,12 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
             url="https://example.com/c",
             sources=["tavily"],
         )
-        service = MultiBackendSearch(
+        service = self.track_client(MultiBackendSearch(
             [
                 FakeBackend("duckduckgo", [result_a, result_b]),
                 FakeBackend("tavily", [duplicate_b, result_c]),
             ]
-        )
+        ))
 
         response = await service.search("example query", limit=3, time_range="week")
 
@@ -543,11 +551,11 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
                 ]
 
         backend = CountingBackend()
-        service = MultiBackendSearch(
+        service = self.track_client(MultiBackendSearch(
             [backend],
             cache_ttl_seconds=60,
             cache_size=8,
-        )
+        ))
 
         first = await service.search("cache query", limit=3)
         second = await service.search("  cache   query  ", limit=3)
@@ -579,7 +587,7 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
                     )
                 ]
 
-        service = MultiBackendSearch([StaticBackend()], max_per_domain=2)
+        service = self.track_client(MultiBackendSearch([StaticBackend()], max_per_domain=2))
         response = await service.search("domain diversity", limit=3)
         urls = [result.url for result in response.results]
 
@@ -633,7 +641,7 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
                 ]
 
         backend = MultiQueryBackend()
-        service = MultiBackendSearch([backend])
+        service = self.track_client(MultiBackendSearch([backend]))
         args = WebSearchArgs(
             query="main question",
             additional_queries=["related angle", " MAIN   QUESTION "],
@@ -660,14 +668,14 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_multi_backend_rejects_too_many_additional_queries(self) -> None:
-        service = MultiBackendSearch(
+        service = self.track_client(MultiBackendSearch(
             [
                 DuckDuckGoSearch(
                     endpoint=self.endpoint,
                     timeout_seconds=2,
                 )
             ]
-        )
+        ))
 
         with self.assertRaises(WebSearchError):
             await service.search(
@@ -743,7 +751,7 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
                 session_id="prefetch-test",
                 tracer=None,
                 services={
-                    "websearch": MultiBackendSearch([StaticBackend()]),
+                    "websearch": self.track_client(MultiBackendSearch([StaticBackend()])),
                     "crawler": crawler,
                     "websearch_prefetch_results": 1,
                     "websearch_prefetch_timeout_seconds": 1,
@@ -784,8 +792,8 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
                     )
                 ]
 
-        response = await MultiBackendSearch(
-            [PartiallyFailingBackend()]
+        response = await self.track_client(
+            MultiBackendSearch([PartiallyFailingBackend()])
         ).search("main", additional_queries=["variant"])
 
         self.assertEqual(response.successful_backends, ["test"])
@@ -827,8 +835,8 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
             ):
                 raise WebSearchError("provider unavailable")
 
-        response = await MultiBackendSearch(
-            [SuccessfulBackend(), FailedBackend()]
+        response = await self.track_client(
+            MultiBackendSearch([SuccessfulBackend(), FailedBackend()])
         ).search("example query")
 
         self.assertEqual(len(response.results), 1)
@@ -849,8 +857,8 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
                 raise WebSearchError("provider unavailable")
 
         with self.assertRaises(WebSearchError) as raised:
-            await MultiBackendSearch(
-                [FailedBackend("duckduckgo"), FailedBackend("tavily")]
+            await self.track_client(
+                MultiBackendSearch([FailedBackend("duckduckgo"), FailedBackend("tavily")])
             ).search("example query")
 
         self.assertEqual(
@@ -889,14 +897,14 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
                 trace_factory=lambda session_id: TraceRecorder(temp_dir, session_id),
                 config=AgentConfig(max_steps=3, timeout_seconds=5),
                 services={
-                    "websearch": MultiBackendSearch(
+                    "websearch": self.track_client(MultiBackendSearch(
                         [
                             DuckDuckGoSearch(
                                 endpoint=self.endpoint,
                                 timeout_seconds=2,
                             )
                         ]
-                    )
+                    ))
                 },
             )
 
@@ -922,20 +930,20 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
     async def test_tavily_search_parses_published_date_and_extractor_caches(self) -> None:
         """TavilySearch 应保留发布日期，且 TavilyExtractor 应支持正文提取与缓存。"""
 
-        search_service = TavilySearch(
+        search_service = self.track_client(TavilySearch(
             api_key="test-key",
             endpoint=self.endpoint.replace("/html/", "/api/search"),
             timeout_seconds=2,
-        )
+        ))
         results = await search_service.search("published date query", limit=3)
         self.assertEqual(results[0].published_date, "2026-12-01")
 
-        extractor = TavilyExtractor(
+        extractor = self.track_client(TavilyExtractor(
             api_key="test-key",
             endpoint=self.endpoint.replace("/html/", "/api/extract"),
             timeout_seconds=2,
             cache_ttl_seconds=60,
-        )
+        ))
         first = await extractor.extract("https://example.org/doc", max_chars=200)
         second = await extractor.extract("https://example.org/doc", max_chars=200)
 
@@ -994,7 +1002,7 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
                 session_id="prefetch-fallback-test",
                 tracer=None,
                 services={
-                    "websearch": MultiBackendSearch([StaticBackend()]),
+                    "websearch": self.track_client(MultiBackendSearch([StaticBackend()])),
                     "crawler": crawler,
                     "websearch_prefetch_results": 1,
                     "websearch_prefetch_timeout_seconds": 1,
@@ -1016,11 +1024,11 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         """Tavily 默认应使用 advanced 切片检索，且提取器应过滤导航噪音与错误页。"""
 
-        search_service = TavilySearch(
+        search_service = self.track_client(TavilySearch(
             api_key="test-key",
             endpoint=self.endpoint.replace("/html/", "/api/search"),
             timeout_seconds=2,
-        )
+        ))
         await search_service.search("advanced query", limit=4)
         self.assertEqual(self.received_tavily_payload["search_depth"], "advanced")
         self.assertEqual(self.received_tavily_payload["chunks_per_source"], 3)
@@ -1065,11 +1073,11 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         await site.start()
         port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
         try:
-            extractor = TavilyExtractor(
+            extractor = self.track_client(TavilyExtractor(
                 api_key="test-key",
                 endpoint=f"http://127.0.0.1:{port}/api/extract",
                 timeout_seconds=2,
-            )
+            ))
             invalid = await extractor.extract("https://example.org/404")
             valid = await extractor.extract("https://example.org/article")
         finally:
@@ -1118,7 +1126,7 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
                 return results[:limit]
 
         backend = CrowdedBackend()
-        service = MultiBackendSearch([backend], max_per_domain=2)
+        service = self.track_client(MultiBackendSearch([backend], max_per_domain=2))
         response = await service.search("oversample", limit=6)
 
         self.assertGreater(backend.requested_limits[0], 6)
@@ -1177,12 +1185,12 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         await site.start()
         port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
         try:
-            extractor = TavilyExtractor(
+            extractor = self.track_client(TavilyExtractor(
                 api_key="test-key",
                 endpoint=f"http://127.0.0.1:{port}/api/extract",
                 timeout_seconds=2,
                 cache_ttl_seconds=60,
-            )
+            ))
             first = await extractor.extract(
                 "https://example.org/report",
                 max_chars=900,
@@ -1268,7 +1276,7 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
                 session_id="skip-nav-test",
                 tracer=None,
                 services={
-                    "websearch": MultiBackendSearch([StaticBackend()]),
+                    "websearch": self.track_client(MultiBackendSearch([StaticBackend()])),
                     "crawler": crawler,
                     "websearch_prefetch_results": 1,
                     "websearch_prefetch_timeout_seconds": 1,

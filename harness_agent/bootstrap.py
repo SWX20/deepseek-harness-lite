@@ -93,6 +93,8 @@ class Runtime:
             await self.storage.close()
         # 记录关闭日志。
         logger.info("Harness Runtime 已关闭")
+        # 释放滚动文件 handler，避免 Windows 上临时日志目录无法删除。
+        logger.remove()
 
 
 def _build_adapter(settings: Settings) -> ModelAdapter:
