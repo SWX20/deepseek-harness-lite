@@ -110,6 +110,12 @@ class WebSearchError(ToolError):
     error_code = "WEB_SEARCH_ERROR"
 
 
+class WebSearchRateLimitError(WebSearchError):
+    """搜索后端返回 429，且需要等待过久时使用。"""
+
+    error_code = "WEB_SEARCH_RATE_LIMIT"
+
+
 class WebFetchError(ToolError):
     """网页抓取工具未能读取目标页面。"""
 

@@ -74,6 +74,15 @@ class Runtime:
     async def close(self) -> None:
         """按依赖顺序释放网络和数据库资源。"""
 
+        # 先关闭 Agent 服务中的搜索后端和正文提取回退服务。
+        websearch = self.agent.services.get("websearch")
+        url_extractor = self.agent.services.get("url_extractor")
+        closed_ids: set[int] = set()
+        for component in (websearch, url_extractor):
+            close = getattr(component, "close", None)
+            if close is not None and id(component) not in closed_ids:
+                closed_ids.add(id(component))
+                await close()
         # 先关闭爬虫 Session。
         await self.crawler.close()
         # 再关闭链接检查 Session。

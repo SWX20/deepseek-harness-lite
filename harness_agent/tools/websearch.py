@@ -15,7 +15,7 @@ import aiohttp
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field
 
-from harness_agent.core.exceptions import WebSearchError
+from harness_agent.core.exceptions import WebSearchError, WebSearchRateLimitError
 from harness_agent.utils.html_extract import extract_focused_markdown
 from harness_agent.utils.http import create_tcp_connector
 from harness_agent.utils.retry import RetryPolicy
@@ -29,6 +29,16 @@ TAVILY_EXTRACT_URL = "https://api.tavily.com/extract"
 MAX_SEARCH_RESPONSE_BYTES = 1_000_000
 MAX_EXTRACT_RESPONSE_BYTES = 4_000_000
 SearchTimeRange = Literal["day", "week", "month", "year"]
+_MAX_RETRY_DELAY_SECONDS = 3.0
+_RETRY_AFTER_FAST_FAIL_SECONDS = 5.0
+_AUTH_CIRCUIT_STATUSES = {401, 402, 403, 432}
+_AUTH_CIRCUIT_COOLDOWN_SECONDS = 30 * 60
+_FIRECRAWL_TIME_RANGE_TBS = {
+    "day": "qdr:d",
+    "week": "qdr:w",
+    "month": "qdr:m",
+    "year": "qdr:y",
+}
 
 
 class WebSearchResult(BaseModel):
@@ -72,6 +82,114 @@ class SearchBackend(Protocol):
         """执行一次搜索并按相关性返回结果。"""
 
 
+class _ClientSession:
+    """搜索后端共享的惰性 aiohttp 连接池。"""
+
+    def __init__(
+        self,
+        *,
+        timeout_seconds: float,
+        connector_limit: int = 8,
+    ) -> None:
+        self.timeout_seconds = timeout_seconds
+        self.connector_limit = connector_limit
+        self._session: aiohttp.ClientSession | None = None
+        self._lock = asyncio.Lock()
+
+    async def get(self) -> aiohttp.ClientSession:
+        """返回现有连接池；首次调用时完成创建。"""
+
+        if self._session is not None and not self._session.closed:
+            return self._session
+        async with self._lock:
+            if self._session is not None and not self._session.closed:
+                return self._session
+            self._session = aiohttp.ClientSession(
+                connector=create_tcp_connector(
+                    limit=self.connector_limit,
+                    limit_per_host=max(1, min(4, self.connector_limit)),
+                    ttl_dns_cache=60,
+                ),
+                timeout=aiohttp.ClientTimeout(total=self.timeout_seconds),
+                trust_env=True,
+            )
+            return self._session
+
+    async def close(self) -> None:
+        """关闭由当前对象创建的连接池。"""
+
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+
+
+class _BackendCircuit:
+    """按 HTTP 状态维护单个搜索后端的进程内熔断状态。"""
+
+    def __init__(self) -> None:
+        self._auth_until = 0.0
+        self._rate_limit_until = 0.0
+        self._last_status: int | None = None
+
+    def skip_reason(self) -> str | None:
+        """返回应跳过该后端的原因；可用时返回 None。"""
+
+        now = time.monotonic()
+        if now < self._auth_until:
+            return f"HTTP {self._last_status or 403} 熔断冷却中"
+        if now < self._rate_limit_until:
+            return "HTTP 429 限流冷却中"
+        return None
+
+    def ensure_available(self, backend_name: str) -> None:
+        """后端处于熔断状态时直接抛出，不再发送 HTTP 请求。"""
+
+        reason = self.skip_reason()
+        if reason is not None:
+            raise WebSearchError(
+                f"{backend_name} {reason}",
+                details={"backend_unavailable": reason},
+            )
+
+    def record_status(self, status: int, retry_after: float | None) -> None:
+        """记录失败状态并设置对应冷却时间。"""
+
+        self._last_status = status
+        now = time.monotonic()
+        if status in _AUTH_CIRCUIT_STATUSES:
+            self._auth_until = now + _AUTH_CIRCUIT_COOLDOWN_SECONDS
+            return
+        if status == 429:
+            cooldown = max(1.0, retry_after or _MAX_RETRY_DELAY_SECONDS)
+            self._rate_limit_until = now + cooldown
+
+
+async def _read_response_snippet(
+    response: aiohttp.ClientResponse,
+    *,
+    max_chars: int = 200,
+) -> str:
+    """读取非成功响应正文的前 200 字符，便于定位限流或认证错误。"""
+
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in response.content.iter_chunked(512):
+        chunks.append(chunk)
+        total += len(chunk)
+        if total >= max_chars:
+            break
+    return b"".join(chunks)[:max_chars].decode("utf-8", errors="replace")
+
+
+def _redact_values_from_text(text: str, values: tuple[str, ...]) -> str:
+    """从响应摘要中移除 API Key 等敏感值。"""
+
+    cleaned = text
+    for value in values:
+        if value:
+            cleaned = cleaned.replace(value, "***REDACTED***")
+    return cleaned
+
+
 @dataclass(slots=True)
 class _RankedResult:
     result: WebSearchResult
@@ -110,6 +228,8 @@ async def _get_with_retries(
     params: dict[str, str],
     max_response_bytes: int,
     retry_policy: RetryPolicy,
+    redact_values: tuple[str, ...] = (),
+    circuit: _BackendCircuit | None = None,
 ) -> tuple[bytes, str | None]:
     """发送 GET 搜索请求，对网络错误、429 和 5xx 做退避重试。"""
 
@@ -130,24 +250,99 @@ async def _get_with_retries(
                         )
                     return body, response.charset
 
-                retryable = response.status == 429 or 500 <= response.status <= 599
+                snippet = _redact_values_from_text(
+                    await _read_response_snippet(response),
+                    redact_values,
+                )
+                retry_after = (
+                    _parse_retry_after(response.headers.get("Retry-After"))
+                    if response.status == 429
+                    else None
+                )
+                if circuit is not None:
+                    circuit.record_status(response.status, retry_after)
+
+                if response.status == 429:
+                    if retry_after is not None and retry_after > _RETRY_AFTER_FAST_FAIL_SECONDS:
+                        logger.warning(
+                            "{} 搜索触发长限流 status=429 retry_after={:.1f}s body={}",
+                            backend_name,
+                            retry_after,
+                            snippet,
+                        )
+                        raise WebSearchRateLimitError(
+                            (
+                                f"{backend_name} 触发限流，等待时间过长 "
+                                f"(Retry-After={retry_after:.1f}s)"
+                            ),
+                            details={
+                                "status_code": 429,
+                                "retry_after": retry_after,
+                                "attempts": attempt,
+                                "response_snippet": snippet,
+                            },
+                        )
+                    if attempt >= total_attempts:
+                        logger.warning(
+                            "{} 搜索返回 HTTP 429 且重试已耗尽 body={}",
+                            backend_name,
+                            snippet,
+                        )
+                        raise WebSearchError(
+                            f"{backend_name} 返回 HTTP 429",
+                            details={
+                                "status_code": 429,
+                                "attempts": attempt,
+                                "retryable": True,
+                                "response_snippet": snippet,
+                            },
+                        )
+                    delay = min(
+                        _MAX_RETRY_DELAY_SECONDS,
+                        retry_after
+                        if retry_after is not None
+                        else retry_policy.delay_for_attempt(attempt),
+                    )
+                    logger.warning(
+                        "{} 搜索重试 status=429 attempt={}/{} delay={:.2f}s body={}",
+                        backend_name,
+                        attempt,
+                        total_attempts,
+                        delay,
+                        snippet,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+
+                retryable = 500 <= response.status <= 599
                 if not retryable or attempt >= total_attempts:
+                    logger.warning(
+                        "{} 搜索返回 HTTP {} body={}",
+                        backend_name,
+                        response.status,
+                        snippet,
+                    )
                     raise WebSearchError(
                         f"{backend_name} 返回 HTTP {response.status}",
                         details={
                             "status_code": response.status,
                             "attempts": attempt,
                             "retryable": retryable,
+                            "response_snippet": snippet,
                         },
                     )
-                delay = retry_policy.delay_for_attempt(attempt)
+                delay = min(
+                    _MAX_RETRY_DELAY_SECONDS,
+                    retry_policy.delay_for_attempt(attempt),
+                )
                 logger.warning(
-                    "{} 搜索重试 status={} attempt={}/{} delay={:.2f}s",
+                    "{} 搜索重试 status={} attempt={}/{} delay={:.2f}s body={}",
                     backend_name,
                     response.status,
                     attempt,
                     total_attempts,
                     delay,
+                    snippet,
                 )
                 await asyncio.sleep(delay)
         except WebSearchError:
@@ -161,7 +356,10 @@ async def _get_with_retries(
                         "attempts": attempt,
                     },
                 ) from exc
-            delay = retry_policy.delay_for_attempt(attempt)
+            delay = min(
+                _MAX_RETRY_DELAY_SECONDS,
+                retry_policy.delay_for_attempt(attempt),
+            )
             logger.warning(
                 "{} 搜索网络重试 exception={} attempt={}/{} delay={:.2f}s",
                 backend_name,
@@ -184,6 +382,8 @@ async def _post_with_retries(
     retry_policy: RetryPolicy,
     form_data: dict[str, str] | None = None,
     json_payload: dict[str, object] | None = None,
+    redact_values: tuple[str, ...] = (),
+    circuit: _BackendCircuit | None = None,
 ) -> tuple[bytes, str | None]:
     """发送搜索请求，对网络错误、429 和 5xx 做退避重试。"""
 
@@ -217,29 +417,99 @@ async def _post_with_retries(
                         chunks.append(chunk)
                     return b"".join(chunks), response.charset
 
-                retryable = response.status == 429 or 500 <= response.status <= 599
+                snippet = _redact_values_from_text(
+                    await _read_response_snippet(response),
+                    redact_values,
+                )
+                retry_after = (
+                    _parse_retry_after(response.headers.get("Retry-After"))
+                    if response.status == 429
+                    else None
+                )
+                if circuit is not None:
+                    circuit.record_status(response.status, retry_after)
+
+                if response.status == 429:
+                    if retry_after is not None and retry_after > _RETRY_AFTER_FAST_FAIL_SECONDS:
+                        logger.warning(
+                            "{} 搜索触发长限流 status=429 retry_after={:.1f}s body={}",
+                            backend_name,
+                            retry_after,
+                            snippet,
+                        )
+                        raise WebSearchRateLimitError(
+                            (
+                                f"{backend_name} 触发限流，等待时间过长 "
+                                f"(Retry-After={retry_after:.1f}s)"
+                            ),
+                            details={
+                                "status_code": 429,
+                                "retry_after": retry_after,
+                                "attempts": attempt,
+                                "response_snippet": snippet,
+                            },
+                        )
+                    if attempt >= total_attempts:
+                        logger.warning(
+                            "{} 搜索返回 HTTP 429 且重试已耗尽 body={}",
+                            backend_name,
+                            snippet,
+                        )
+                        raise WebSearchError(
+                            f"{backend_name} 返回 HTTP 429",
+                            details={
+                                "status_code": 429,
+                                "attempts": attempt,
+                                "retryable": True,
+                                "response_snippet": snippet,
+                            },
+                        )
+                    delay = min(
+                        _MAX_RETRY_DELAY_SECONDS,
+                        retry_after
+                        if retry_after is not None
+                        else retry_policy.delay_for_attempt(attempt),
+                    )
+                    logger.warning(
+                        "{} 搜索重试 status=429 attempt={}/{} delay={:.2f}s body={}",
+                        backend_name,
+                        attempt,
+                        total_attempts,
+                        delay,
+                        snippet,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+
+                retryable = 500 <= response.status <= 599
                 if not retryable or attempt >= total_attempts:
+                    logger.warning(
+                        "{} 搜索返回 HTTP {} body={}",
+                        backend_name,
+                        response.status,
+                        snippet,
+                    )
                     raise WebSearchError(
                         f"{backend_name} 返回 HTTP {response.status}",
                         details={
                             "status_code": response.status,
                             "attempts": attempt,
                             "retryable": retryable,
+                            "response_snippet": snippet,
                         },
                     )
-                retry_after = _parse_retry_after(response.headers.get("Retry-After"))
-                delay = (
-                    min(30.0, retry_after)
-                    if retry_after is not None
-                    else retry_policy.delay_for_attempt(attempt)
+                delay = min(
+                    _MAX_RETRY_DELAY_SECONDS,
+                    retry_policy.delay_for_attempt(attempt),
                 )
                 logger.warning(
-                    "{} 搜索重试 status={} attempt={}/{} delay={:.2f}s",
+                    "{} 搜索重试 status={} attempt={}/{} delay={:.2f}s body={}",
                     backend_name,
                     response.status,
                     attempt,
                     total_attempts,
                     delay,
+                    snippet,
                 )
                 await asyncio.sleep(delay)
         except WebSearchError:
@@ -253,7 +523,10 @@ async def _post_with_retries(
                         "attempts": attempt,
                     },
                 ) from exc
-            delay = retry_policy.delay_for_attempt(attempt)
+            delay = min(
+                _MAX_RETRY_DELAY_SECONDS,
+                retry_policy.delay_for_attempt(attempt),
+            )
             logger.warning(
                 "{} 搜索网络重试 exception={} attempt={}/{} delay={:.2f}s",
                 backend_name,
@@ -378,9 +651,14 @@ class DuckDuckGoSearch:
         self._retry_policy = RetryPolicy(
             max_retries=max_retries,
             base_delay_seconds=retry_base_delay_seconds,
-            max_delay_seconds=8.0,
+            max_delay_seconds=_MAX_RETRY_DELAY_SECONDS,
             jitter_ratio=0.2,
         )
+        self._client = _ClientSession(
+            timeout_seconds=timeout_seconds,
+            connector_limit=4,
+        )
+        self._circuit = _BackendCircuit()
 
     async def search(
         self,
@@ -390,8 +668,8 @@ class DuckDuckGoSearch:
         time_range: SearchTimeRange | None = None,
     ) -> list[WebSearchResult]:
         normalized_query = _validate_search_request(query, limit, time_range)
+        self._circuit.ensure_available("DuckDuckGo")
 
-        timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
         date_filter = {
             "day": "d",
             "week": "w",
@@ -401,29 +679,31 @@ class DuckDuckGoSearch:
         form_data = {"q": normalized_query}
         if time_range is not None:
             form_data["df"] = date_filter[time_range]
-        async with aiohttp.ClientSession(
-            connector=create_tcp_connector(),
-            timeout=timeout,
-            trust_env=True,
-        ) as session:
-            body, charset = await _post_with_retries(
-                session=session,
-                endpoint=self.endpoint,
-                backend_name="DuckDuckGo",
-                headers={
-                    "User-Agent": (
-                        "Mozilla/5.0 (compatible; DeepSeekHarnessLite/0.1; "
-                        "+https://duckduckgo.com)"
-                    ),
-                    "Accept": "text/html",
-                },
-                form_data=form_data,
-                max_response_bytes=self.max_response_bytes,
-                retry_policy=self._retry_policy,
-            )
+        session = await self._client.get()
+        body, charset = await _post_with_retries(
+            session=session,
+            endpoint=self.endpoint,
+            backend_name="DuckDuckGo",
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (compatible; DeepSeekHarnessLite/0.1; "
+                    "+https://duckduckgo.com)"
+                ),
+                "Accept": "text/html",
+            },
+            form_data=form_data,
+            max_response_bytes=self.max_response_bytes,
+            retry_policy=self._retry_policy,
+            circuit=self._circuit,
+        )
         html = body.decode(charset or "utf-8", errors="replace")
 
         return parse_duckduckgo_html(html, limit=limit)
+
+    async def close(self) -> None:
+        """关闭共享连接池。"""
+
+        await self._client.close()
 
 
 def _resolve_bing_url(href: str) -> str | None:
@@ -555,9 +835,14 @@ class BingSearch:
         self._retry_policy = RetryPolicy(
             max_retries=max_retries,
             base_delay_seconds=retry_base_delay_seconds,
-            max_delay_seconds=8.0,
+            max_delay_seconds=_MAX_RETRY_DELAY_SECONDS,
             jitter_ratio=0.2,
         )
+        self._client = _ClientSession(
+            timeout_seconds=timeout_seconds,
+            connector_limit=4,
+        )
+        self._circuit = _BackendCircuit()
 
     async def search(
         self,
@@ -567,32 +852,34 @@ class BingSearch:
         time_range: SearchTimeRange | None = None,
     ) -> list[WebSearchResult]:
         normalized_query = _validate_search_request(query, limit, time_range)
-        timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
-        async with aiohttp.ClientSession(
-            connector=create_tcp_connector(),
-            timeout=timeout,
-            trust_env=True,
-        ) as session:
-            body, charset = await _get_with_retries(
-                session=session,
-                endpoint=self.endpoint,
-                backend_name="Bing",
-                headers={
-                    "User-Agent": (
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                        "AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
-                    ),
-                    "Accept": "text/html,application/xhtml+xml",
-                    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.7",
-                },
-                params={"q": normalized_query},
-                max_response_bytes=self.max_response_bytes,
-                retry_policy=self._retry_policy,
-            )
+        self._circuit.ensure_available("Bing")
+        session = await self._client.get()
+        body, charset = await _get_with_retries(
+            session=session,
+            endpoint=self.endpoint,
+            backend_name="Bing",
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+                ),
+                "Accept": "text/html,application/xhtml+xml",
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.7",
+            },
+            params={"q": normalized_query},
+            max_response_bytes=self.max_response_bytes,
+            retry_policy=self._retry_policy,
+            circuit=self._circuit,
+        )
         return parse_bing_html(
             body.decode(charset or "utf-8", errors="replace"),
             limit=limit,
         )
+
+    async def close(self) -> None:
+        """关闭共享连接池。"""
+
+        await self._client.close()
 
 
 _IMAGE_ONLY_LINE_RE = re.compile(
@@ -658,19 +945,28 @@ class FirecrawlSearch:
         max_response_bytes: int = MAX_SEARCH_RESPONSE_BYTES,
         max_retries: int = 1,
         retry_base_delay_seconds: float = 0.5,
+        concurrency: int = 1,
     ) -> None:
         if not api_key.strip():
             raise ValueError("Firecrawl API Key 不能为空")
+        if concurrency not in {1, 2}:
+            raise ValueError("Firecrawl 搜索并发度只能是 1 或 2")
         self.api_key = api_key.strip()
         self.endpoint = endpoint
         self.timeout_seconds = timeout_seconds
         self.max_response_bytes = max_response_bytes
+        self._semaphore = asyncio.Semaphore(concurrency)
         self._retry_policy = RetryPolicy(
             max_retries=max_retries,
             base_delay_seconds=retry_base_delay_seconds,
-            max_delay_seconds=8.0,
+            max_delay_seconds=_MAX_RETRY_DELAY_SECONDS,
             jitter_ratio=0.2,
         )
+        self._client = _ClientSession(
+            timeout_seconds=timeout_seconds,
+            connector_limit=max(2, concurrency + 1),
+        )
+        self._circuit = _BackendCircuit()
 
     async def search(
         self,
@@ -680,19 +976,16 @@ class FirecrawlSearch:
         time_range: SearchTimeRange | None = None,
     ) -> list[WebSearchResult]:
         normalized_query = _validate_search_request(query, limit, time_range)
-        timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
         request_payload: dict[str, object] = {
             "query": normalized_query,
             "limit": limit,
             "sources": ["web"],
         }
         if time_range is not None:
-            request_payload["time_range"] = time_range
-        async with aiohttp.ClientSession(
-            connector=create_tcp_connector(),
-            timeout=timeout,
-            trust_env=True,
-        ) as session:
+            request_payload["tbs"] = _FIRECRAWL_TIME_RANGE_TBS[time_range]
+        async with self._semaphore:
+            self._circuit.ensure_available("Firecrawl")
+            session = await self._client.get()
             body, _ = await _post_with_retries(
                 session=session,
                 endpoint=self.endpoint,
@@ -704,6 +997,8 @@ class FirecrawlSearch:
                 json_payload=request_payload,
                 max_response_bytes=self.max_response_bytes,
                 retry_policy=self._retry_policy,
+                redact_values=(self.api_key,),
+                circuit=self._circuit,
             )
         try:
             payload = json.loads(body)
@@ -743,6 +1038,11 @@ class FirecrawlSearch:
                 break
         return results
 
+    async def close(self) -> None:
+        """关闭共享连接池。"""
+
+        await self._client.close()
+
 
 class FirecrawlExtractor:
     """基于 Firecrawl Scrape API 的网页正文回退提取器。"""
@@ -775,9 +1075,14 @@ class FirecrawlExtractor:
         self._retry_policy = RetryPolicy(
             max_retries=max_retries,
             base_delay_seconds=retry_base_delay_seconds,
-            max_delay_seconds=8.0,
+            max_delay_seconds=_MAX_RETRY_DELAY_SECONDS,
             jitter_ratio=0.2,
         )
+        self._client = _ClientSession(
+            timeout_seconds=timeout_seconds,
+            connector_limit=4,
+        )
+        self._circuit = _BackendCircuit()
 
     def _cache_get(self, url: str) -> dict[str, Any] | None:
         if self.cache_ttl_seconds <= 0 or self.cache_size <= 0:
@@ -825,30 +1130,28 @@ class FirecrawlExtractor:
                 "fallback": "firecrawl_scrape",
             }
 
-        timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
         request_payload = {
             "url": url,
             "formats": ["markdown"],
             "onlyMainContent": True,
         }
         try:
-            async with aiohttp.ClientSession(
-                connector=create_tcp_connector(),
-                timeout=timeout,
-                trust_env=True,
-            ) as session:
-                body, _ = await _post_with_retries(
-                    session=session,
-                    endpoint=self.endpoint,
-                    backend_name="FirecrawlScrape",
-                    headers={
-                        "Accept": "application/json",
-                        "Authorization": f"Bearer {self.api_key}",
-                    },
-                    json_payload=request_payload,
-                    max_response_bytes=self.max_response_bytes,
-                    retry_policy=self._retry_policy,
-                )
+            self._circuit.ensure_available("FirecrawlScrape")
+            session = await self._client.get()
+            body, _ = await _post_with_retries(
+                session=session,
+                endpoint=self.endpoint,
+                backend_name="FirecrawlScrape",
+                headers={
+                    "Accept": "application/json",
+                    "Authorization": f"Bearer {self.api_key}",
+                },
+                json_payload=request_payload,
+                max_response_bytes=self.max_response_bytes,
+                retry_policy=self._retry_policy,
+                redact_values=(self.api_key,),
+                circuit=self._circuit,
+            )
             payload = json.loads(body)
         except asyncio.CancelledError:
             raise
@@ -880,6 +1183,11 @@ class FirecrawlExtractor:
         self._cache_put(url, result)
         return result
 
+    async def close(self) -> None:
+        """关闭共享连接池。"""
+
+        await self._client.close()
+
 
 class TavilySearch:
     """Tavily JSON 搜索客户端。"""
@@ -909,9 +1217,14 @@ class TavilySearch:
         self._retry_policy = RetryPolicy(
             max_retries=max_retries,
             base_delay_seconds=retry_base_delay_seconds,
-            max_delay_seconds=8.0,
+            max_delay_seconds=_MAX_RETRY_DELAY_SECONDS,
             jitter_ratio=0.2,
         )
+        self._client = _ClientSession(
+            timeout_seconds=timeout_seconds,
+            connector_limit=5,
+        )
+        self._circuit = _BackendCircuit()
 
     async def search(
         self,
@@ -922,7 +1235,7 @@ class TavilySearch:
         search_depth: Literal["basic", "advanced"] | None = None,
     ) -> list[WebSearchResult]:
         normalized_query = _validate_search_request(query, limit, time_range)
-        timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
+        self._circuit.ensure_available("Tavily")
         depth = search_depth or self.search_depth
         request_payload: dict[str, object] = {
             "api_key": self.api_key,
@@ -934,20 +1247,18 @@ class TavilySearch:
             request_payload["chunks_per_source"] = self.chunks_per_source
         if time_range is not None:
             request_payload["time_range"] = time_range
-        async with aiohttp.ClientSession(
-            connector=create_tcp_connector(),
-            timeout=timeout,
-            trust_env=True,
-        ) as session:
-            body, _ = await _post_with_retries(
-                session=session,
-                endpoint=self.endpoint,
-                backend_name="Tavily",
-                headers={"Accept": "application/json"},
-                json_payload=request_payload,
-                max_response_bytes=self.max_response_bytes,
-                retry_policy=self._retry_policy,
-            )
+        session = await self._client.get()
+        body, _ = await _post_with_retries(
+            session=session,
+            endpoint=self.endpoint,
+            backend_name="Tavily",
+            headers={"Accept": "application/json"},
+            json_payload=request_payload,
+            max_response_bytes=self.max_response_bytes,
+            retry_policy=self._retry_policy,
+            redact_values=(self.api_key,),
+            circuit=self._circuit,
+        )
 
         try:
             payload = json.loads(body)
@@ -992,6 +1303,11 @@ class TavilySearch:
                 break
         return results
 
+    async def close(self) -> None:
+        """关闭共享连接池。"""
+
+        await self._client.close()
+
 
 class TavilyExtractor:
     """基于 Tavily Extract API 的网页正文回退提取器。"""
@@ -1022,9 +1338,14 @@ class TavilyExtractor:
         self._retry_policy = RetryPolicy(
             max_retries=max_retries,
             base_delay_seconds=retry_base_delay_seconds,
-            max_delay_seconds=8.0,
+            max_delay_seconds=_MAX_RETRY_DELAY_SECONDS,
             jitter_ratio=0.2,
         )
+        self._client = _ClientSession(
+            timeout_seconds=timeout_seconds,
+            connector_limit=5,
+        )
+        self._circuit = _BackendCircuit()
 
     @staticmethod
     def _truncate_markdown(
@@ -1081,7 +1402,6 @@ class TavilyExtractor:
                 "cached": True,
             }
 
-        timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
         request_payload: dict[str, object] = {
             "api_key": self.api_key,
             "urls": [url],
@@ -1089,20 +1409,19 @@ class TavilyExtractor:
             "format": "markdown",
         }
         try:
-            async with aiohttp.ClientSession(
-                connector=create_tcp_connector(),
-                timeout=timeout,
-                trust_env=True,
-            ) as session:
-                body, _ = await _post_with_retries(
-                    session=session,
-                    endpoint=self.endpoint,
-                    backend_name="TavilyExtract",
-                    headers={"Accept": "application/json"},
-                    json_payload=request_payload,
-                    max_response_bytes=self.max_response_bytes,
-                    retry_policy=self._retry_policy,
-                )
+            self._circuit.ensure_available("TavilyExtract")
+            session = await self._client.get()
+            body, _ = await _post_with_retries(
+                session=session,
+                endpoint=self.endpoint,
+                backend_name="TavilyExtract",
+                headers={"Accept": "application/json"},
+                json_payload=request_payload,
+                max_response_bytes=self.max_response_bytes,
+                retry_policy=self._retry_policy,
+                redact_values=(self.api_key,),
+                circuit=self._circuit,
+            )
             payload = json.loads(body)
         except asyncio.CancelledError:
             raise
@@ -1146,6 +1465,11 @@ class TavilyExtractor:
                 "cached": False,
             }
         return None
+
+    async def close(self) -> None:
+        """关闭共享连接池。"""
+
+        await self._client.close()
 
 
 class MultiBackendSearch:
@@ -1266,12 +1590,27 @@ class MultiBackendSearch:
         if cached_response is not None:
             return cached_response.model_copy(update={"cached": True})
 
+        skipped_backends: dict[str, str] = {}
+        active_backends: list[SearchBackend] = []
+        for backend in self.backends:
+            circuit = getattr(backend, "_circuit", None)
+            skip_reason = circuit.skip_reason() if circuit is not None else None
+            if skip_reason:
+                skipped_backends[backend.name] = skip_reason
+            else:
+                active_backends.append(backend)
+        if not active_backends:
+            raise WebSearchError(
+                "所有搜索后端均处于熔断冷却中",
+                details={"backend_errors": skipped_backends},
+            )
+
         # 向单个后端适当过采样，避免单一高噪域名按 max_per_domain 限流后挤占异源结果。
         backend_limit = min(10, max(limit, limit + 4))
         requests = [
             (query_index, search_query, backend)
             for query_index, search_query in enumerate(queries, start=1)
-            for backend in self.backends
+            for backend in active_backends
         ]
         outcomes = await asyncio.gather(
             *(
@@ -1348,7 +1687,7 @@ class MultiBackendSearch:
             for backend in self.backends
             if backend.name in successful_backend_names
         ]
-        failed_backends: dict[str, str] = {}
+        failed_backends: dict[str, str] = dict(skipped_backends)
         failed_queries: dict[str, str] = {}
         for backend in self.backends:
             failures = failed_attempts.get(backend.name, [])
@@ -1414,6 +1753,16 @@ class MultiBackendSearch:
         )
         self._cache_put(cache_key, response)
         return response
+
+    async def close(self) -> None:
+        """统一关闭所有底层后端共享的连接池。"""
+
+        closed_ids: set[int] = set()
+        for backend in self.backends:
+            close = getattr(backend, "close", None)
+            if close is not None and id(backend) not in closed_ids:
+                closed_ids.add(id(backend))
+                await close()
 
 
 def _validate_search_request(

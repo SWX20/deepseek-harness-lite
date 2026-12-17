@@ -2,6 +2,7 @@
 
 import asyncio
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,7 +10,10 @@ from types import SimpleNamespace
 from aiohttp import web
 
 from harness_agent.core.agent import Agent, AgentConfig
-from harness_agent.core.exceptions import CrawlForbiddenError, WebSearchError
+from harness_agent.core.exceptions import (
+    CrawlForbiddenError,
+    WebSearchError,
+)
 from harness_agent.core.presets import get_tool_preset
 from harness_agent.core.registry import ToolContext, ToolRegistry
 from harness_agent.core.schemas import ModelResponse, ToolCall
@@ -231,6 +235,189 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results[0].url, "https://example.com/firecrawl")
         self.assertEqual(results[0].title, "Firecrawl Article")
         self.assertEqual(results[0].snippet, "A Firecrawl result.")
+
+    async def test_firecrawl_time_range_maps_week_to_tbs(self) -> None:
+        """Firecrawl v2 应使用 tbs=qdr:w，而不是直接上传 time_range。"""
+
+        service = FirecrawlSearch(
+            api_key="test-key",
+            endpoint=self.endpoint.replace("/html/", "/api/firecrawl"),
+            timeout_seconds=2,
+        )
+
+        await service.search("firecrawl query", limit=3, time_range="week")
+
+        self.assertEqual(self.received_tavily_payload["tbs"], "qdr:w")
+        self.assertNotIn("time_range", self.received_tavily_payload)
+
+    async def test_firecrawl_432_trips_backend_without_second_request(self) -> None:
+        """432 应触发进程内熔断，第二次查询不得再发 HTTP 请求。"""
+
+        app = web.Application()
+        calls = 0
+
+        async def quota_handler(request: web.Request) -> web.Response:
+            nonlocal calls
+            calls += 1
+            return web.Response(status=432, text="quota exhausted")
+
+        app.router.add_post("/api/firecrawl", quota_handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        try:
+            backend = FirecrawlSearch(
+                api_key="test-key",
+                endpoint=f"http://127.0.0.1:{port}/api/firecrawl",
+                timeout_seconds=2,
+                max_retries=0,
+                retry_base_delay_seconds=0.001,
+            )
+            service = MultiBackendSearch([backend], cache_ttl_seconds=0)
+            with self.assertRaises(WebSearchError):
+                await service.search("first quota")
+            with self.assertRaises(WebSearchError) as raised:
+                await service.search("second quota")
+        finally:
+            await runner.cleanup()
+
+        self.assertEqual(calls, 1)
+        self.assertIn(
+            "432",
+            raised.exception.details["backend_errors"]["firecrawl"],
+        )
+
+    async def test_429_long_retry_after_fails_fast_and_switches_backend(self) -> None:
+        """Retry-After=30 时不得死等，应快速失败并让健康后端返回结果。"""
+
+        app = web.Application()
+        rate_limited_calls = 0
+
+        async def rate_limit_handler(request: web.Request) -> web.Response:
+            nonlocal rate_limited_calls
+            rate_limited_calls += 1
+            return web.Response(
+                status=429,
+                text="slow down",
+                headers={"Retry-After": "30"},
+            )
+
+        app.router.add_post("/api/firecrawl", rate_limit_handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+
+        class HealthyBackend:
+            name = "healthy"
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def search(self, query, *, limit=5, time_range=None):
+                self.calls += 1
+                return [
+                    WebSearchResult(
+                        title="Healthy result",
+                        url="https://example.com/healthy",
+                        sources=[self.name],
+                    )
+                ]
+
+        healthy = HealthyBackend()
+        try:
+            firecrawl = FirecrawlSearch(
+                api_key="test-key",
+                endpoint=f"http://127.0.0.1:{port}/api/firecrawl",
+                timeout_seconds=2,
+                max_retries=2,
+                retry_base_delay_seconds=0.001,
+            )
+            service = MultiBackendSearch(
+                [firecrawl, healthy],
+                cache_ttl_seconds=0,
+            )
+            started = time.monotonic()
+            response = await service.search("rate limited query")
+            elapsed = time.monotonic() - started
+        finally:
+            await runner.cleanup()
+
+        self.assertLess(elapsed, 5.0)
+        self.assertEqual(rate_limited_calls, 1)
+        self.assertEqual(healthy.calls, 1)
+        self.assertEqual(response.successful_backends, ["healthy"])
+        self.assertEqual(
+            response.failed_backends,
+            {"firecrawl": "WebSearchRateLimitError (HTTP 429)"},
+        )
+        self.assertEqual(len(response.results), 1)
+
+    async def test_firecrawl_semaphore_serializes_concurrent_searches(self) -> None:
+        """Firecrawl 默认并发度为 1，多个查询不得同时进入处理函数。"""
+
+        app = web.Application()
+        active = 0
+        max_active = 0
+
+        async def serial_handler(request: web.Request) -> web.Response:
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            try:
+                await asyncio.sleep(0.05)
+                return web.json_response(
+                    {
+                        "success": True,
+                        "data": {
+                            "web": [
+                                {
+                                    "url": "https://example.com/result",
+                                    "title": "Result",
+                                    "description": "ok",
+                                }
+                            ]
+                        },
+                    }
+                )
+            finally:
+                active -= 1
+
+        app.router.add_post("/api/firecrawl", serial_handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        try:
+            service = FirecrawlSearch(
+                api_key="test-key",
+                endpoint=f"http://127.0.0.1:{port}/api/firecrawl",
+                timeout_seconds=2,
+                concurrency=1,
+            )
+            await asyncio.gather(
+                service.search("first query"),
+                service.search("second query"),
+            )
+        finally:
+            await runner.cleanup()
+
+        self.assertEqual(max_active, 1)
+
+    async def test_backend_close_closes_shared_session(self) -> None:
+        """各搜索后端应支持关闭延迟创建的连接池。"""
+
+        service = DuckDuckGoSearch(endpoint=self.endpoint, timeout_seconds=2)
+        await service.search("example query", limit=3)
+        self.assertIsNotNone(service._client._session)
+
+        await service.close()
+
+        self.assertTrue(service._client._session.closed)
 
     async def test_firecrawl_extractor_returns_focused_markdown(self) -> None:
         service = FirecrawlExtractor(
