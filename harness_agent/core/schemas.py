@@ -250,7 +250,7 @@ class StreamEvent(BaseModel):
     """流式模型输出的单个事件。"""
 
     # 事件类型固定为文本增量、工具调用增量、结束和错误。
-    event_type: Literal["text_delta", "tool_call_delta", "done", "error"]
+    event_type: Literal["text_delta", "reasoning_delta", "tool_call_delta", "done", "error"]
     # 文本增量只在 text_delta 中存在。
     text: str = ""
     # 工具调用增量结构保持原始字段，由适配器聚合后再转 ToolCall。

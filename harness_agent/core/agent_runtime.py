@@ -127,11 +127,37 @@ async def run_turn(
             elapsed_ms=elapsed_ms,
         )
     except asyncio.TimeoutError:
+        repair_incomplete_tool_calls(session)
+        evidence = tool_evidence_answer(session)
+        if evidence is not None:
+            session.add_message(ChatMessage(role="assistant", content=evidence))
+            session.mark_completed()
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            await tracer.emit(
+                "agent.timeout.fallback",
+                session_id=session.session_id,
+                tool_calls=len(session.tool_history),
+                elapsed_ms=elapsed_ms,
+            )
+            _agent_logger.warning(
+                "Agent 硬超时但已有成功工具结果，返回证据兜底 session_id={} tools={} elapsed_ms={}",
+                session.session_id,
+                len(session.tool_history),
+                elapsed_ms,
+            )
+            return AgentRunResult(
+                task=normalized_message,
+                session_id=session.session_id,
+                success=True,
+                answer=evidence,
+                iterations=session.model_calls,
+                tool_call_count=len(session.tool_history),
+                elapsed_ms=elapsed_ms,
+            )
         error = AgentTimeoutError(
             f"Agent 任务超过 {agent.config.timeout_seconds:.1f} 秒",
             details={"timeout_seconds": agent.config.timeout_seconds},
         )
-        repair_incomplete_tool_calls(session)
         session.mark_failed(str(error))
         await tracer.exception(error, stage="agent.turn.timeout")
         return failed_result(

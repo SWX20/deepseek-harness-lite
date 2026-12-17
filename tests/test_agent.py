@@ -27,6 +27,7 @@ from harness_agent.core.schemas import (
     ModelResponse,
     StreamEvent,
     ToolCall,
+    ToolExecutionRecord,
     ToolResult,
 )
 # 会话管理和 tracing。
@@ -597,6 +598,45 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(second.success)
         self.assertEqual(second.answer, "恢复后的回答")
+
+    async def test_hard_timeout_returns_tool_evidence_when_available(self) -> None:
+        """硬超时但已有成功工具结果时，应返回证据兜底而不是整体失败。"""
+
+        adapter = ScriptedModelAdapter([])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            agent = Agent(
+                adapter=adapter,
+                registry=ToolRegistry(),
+                sessions=SessionManager(),
+                trace_factory=lambda session_id: TraceRecorder(temp_dir, session_id),
+                config=AgentConfig(max_steps=3, timeout_seconds=0.01),
+            )
+            session = await agent.sessions.create("硬超时证据兜底")
+            session.record_tool(
+                ToolExecutionRecord(
+                    call_id="evidence-1",
+                    tool_name="web_fetch",
+                    arguments={"url": "https://example.com/report"},
+                    success=True,
+                    content="关键证据：2026 年营收增长 32%。",
+                    elapsed_ms=1,
+                    structured_data={
+                        "final_url": "https://example.com/report",
+                        "title": "财务报告",
+                    },
+                )
+            )
+
+            async def slow_run_loop(**kwargs):
+                await asyncio.sleep(0.15)
+                return "不应到达这里的最终答案"
+
+            agent._run_loop = slow_run_loop
+            result = await agent.run_turn(session, "汇总财务报告")
+
+        self.assertTrue(result.success)
+        self.assertIn("营收增长 32%", result.answer)
+        self.assertEqual(result.tool_call_count, 1)
 
     async def test_context_trimming_keeps_latest_turn(self) -> None:
         """上下文超预算时删除最早轮次，保留系统消息和最新用户消息。"""

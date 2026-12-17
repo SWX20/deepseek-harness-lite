@@ -1,7 +1,11 @@
 """轻量网页图片视觉检查工具。"""
 
+import asyncio
 import base64
 import io
+from collections import OrderedDict
+import time
+from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 import aiohttp
@@ -25,6 +29,8 @@ _IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
 _MAX_IMAGE_BYTES = 8 * 1024 * 1024
 _MAX_IMAGE_DIMENSION = 1536
 _IMAGE_QUALITY = 85
+_DEFAULT_CACHE_SIZE = 32
+_DEFAULT_CACHE_TTL_SECONDS = 300.0
 
 
 class InspectImageArgs(BaseModel):
@@ -88,6 +94,176 @@ def _optimize_image(
         return content, content_type
 
 
+async def _download_image(
+    session: aiohttp.ClientSession,
+    url: str,
+    validate_url: Any,
+) -> tuple[bytes, str, str]:
+    """下载并跟随重定向，同时逐跳执行 URL 安全校验。"""
+
+    current_url = url
+    content_type = ""
+    content = b""
+    for redirect_index in range(6):
+        async with session.get(
+            current_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (compatible; DeepSeekHarnessLite/0.1)",
+                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+            },
+            allow_redirects=False,
+        ) as response:
+            if response.status in {301, 302, 303, 307, 308}:
+                if redirect_index >= 5:
+                    raise WebFetchError("图片重定向次数超过上限")
+                location = response.headers.get("Location", "")
+                if not location:
+                    raise WebFetchError("图片重定向缺少 Location")
+                current_url = urljoin(current_url, location)
+                await validate_url(current_url)
+                continue
+            if response.status != 200:
+                raise WebFetchError(
+                    f"图片下载失败，HTTP {response.status}",
+                    details={"url": current_url, "status_code": response.status},
+                )
+            content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip()
+            content = await response.content.read(_MAX_IMAGE_BYTES + 1)
+            break
+    return content, content_type, current_url
+
+
+def _content_type_from_url(url: str) -> str:
+    """根据 URL 路径猜测图片 MIME，服务端未给 Content-Type 时使用。"""
+
+    return next(
+        (
+            mimetype
+            for extension, mimetype in (
+                (".png", "image/png"),
+                (".jpg", "image/jpeg"),
+                (".jpeg", "image/jpeg"),
+                (".webp", "image/webp"),
+                (".gif", "image/gif"),
+                (".bmp", "image/bmp"),
+            )
+            if urlsplit(url).path.lower().endswith(extension)
+        ),
+        "",
+    )
+
+
+class ImageInspectService:
+    """复用 HTTP Session，并对图片压缩结果做 LRU/TTL 缓存的检查服务。"""
+
+    def __init__(
+        self,
+        *,
+        validate_url: Any,
+        timeout_seconds: float = 15.0,
+        cache_size: int = _DEFAULT_CACHE_SIZE,
+        cache_ttl_seconds: float = _DEFAULT_CACHE_TTL_SECONDS,
+    ) -> None:
+        if not callable(validate_url):
+            raise WebFetchError("ImageInspectService 需要 URL 安全校验函数")
+        if cache_size < 0 or cache_ttl_seconds < 0:
+            raise ValueError("图片缓存参数不能为负数")
+        self._validate_url = validate_url
+        self.timeout_seconds = timeout_seconds
+        self.cache_size = cache_size
+        self.cache_ttl_seconds = cache_ttl_seconds
+        self._session: aiohttp.ClientSession | None = None
+        self._session_lock = asyncio.Lock()
+        self._cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is not None and not self._session.closed:
+            return self._session
+        async with self._session_lock:
+            if self._session is not None and not self._session.closed:
+                return self._session
+            self._session = aiohttp.ClientSession(
+                connector=create_tcp_connector(),
+                timeout=aiohttp.ClientTimeout(total=self.timeout_seconds),
+                trust_env=True,
+            )
+            return self._session
+
+    def _cache_get(self, url: str) -> dict[str, Any] | None:
+        if self.cache_size <= 0 or self.cache_ttl_seconds <= 0:
+            return None
+        item = self._cache.get(url)
+        if item is None:
+            return None
+        stored_at, payload = item
+        if time.monotonic() - stored_at > self.cache_ttl_seconds:
+            del self._cache[url]
+            return None
+        self._cache.move_to_end(url)
+        return dict(payload)
+
+    def _cache_put(self, url: str, payload: dict[str, Any]) -> None:
+        if self.cache_size <= 0 or self.cache_ttl_seconds <= 0:
+            return
+        self._cache[url] = (time.monotonic(), dict(payload))
+        self._cache.move_to_end(url)
+        while len(self._cache) > self.cache_size:
+            self._cache.popitem(last=False)
+
+    async def inspect(self, url: str, *, question: str | None = None) -> dict[str, Any]:
+        """下载、压缩并缓存图片，返回图片视觉输入所需的元数据。"""
+
+        cached = self._cache_get(url)
+        if cached is not None:
+            cached["cached"] = True
+            cached["question"] = question
+            return cached
+
+        await self._validate_url(url)
+        session = await self._get_session()
+        content, content_type, final_url = await _download_image(
+            session,
+            url,
+            self._validate_url,
+        )
+        if len(content) > _MAX_IMAGE_BYTES:
+            raise WebFetchError("图片超过 8 MiB 限制", details={"url": url})
+        if not content_type.startswith("image/"):
+            content_type = _content_type_from_url(url)
+        if not content_type.startswith("image/"):
+            raise WebFetchError("目标 URL 不是图片")
+
+        optimized, optimized_type = _optimize_image(content, content_type)
+        encoded = base64.b64encode(optimized).decode("ascii")
+        data_url = f"data:{optimized_type};base64,{encoded}"
+        payload = {
+            "requested_url": url,
+            "final_url": final_url,
+            "content_type": optimized_type,
+            "data_url": data_url,
+            "image_bytes": len(optimized),
+            "question": question,
+            "cached": False,
+        }
+        self._cache_put(url, payload)
+        return payload
+
+    async def close(self) -> None:
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+
+    async def __aenter__(self) -> "ImageInspectService":
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: object,
+        exc_value: object,
+        traceback: object,
+    ) -> None:
+        await self.close()
+
+
 @tool(
     name="inspect_image",
     description=(
@@ -110,63 +286,32 @@ async def inspect_image(args: InspectImageArgs, context: ToolContext) -> ToolRes
         raise WebFetchError("当前 crawler 不支持 URL 安全校验")
     await validate_url(args.url)
 
+    inspector = context.services.get("image_inspector")
+    if inspector is not None and callable(getattr(inspector, "inspect", None)):
+        meta = await inspector.inspect(args.url, question=args.question)
+        return ToolResult(
+            content=(
+                "图片已下载并作为视觉输入加入下一轮用户消息。"
+                "请直接观察图片内容，结合问题给出最终答案。"
+            ),
+            structured_data=meta,
+        )
+
     timeout = aiohttp.ClientTimeout(total=15.0)
     async with aiohttp.ClientSession(
         connector=create_tcp_connector(),
         timeout=timeout,
         trust_env=True,
     ) as session:
-        current_url = args.url
-        content_type = ""
-        content = b""
-        for redirect_index in range(6):
-            async with session.get(
-                current_url,
-                headers={
-                    "User-Agent": (
-                        "Mozilla/5.0 (compatible; DeepSeekHarnessLite/0.1)"
-                    ),
-                    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-                },
-                allow_redirects=False,
-            ) as response:
-                if response.status in {301, 302, 303, 307, 308}:
-                    if redirect_index >= 5:
-                        raise WebFetchError("图片重定向次数超过上限")
-                    location = response.headers.get("Location", "")
-                    if not location:
-                        raise WebFetchError("图片重定向缺少 Location")
-                    current_url = urljoin(current_url, location)
-                    await validate_url(current_url)
-                    continue
-                if response.status != 200:
-                    raise WebFetchError(
-                        f"图片下载失败，HTTP {response.status}",
-                        details={"url": current_url, "status_code": response.status},
-                    )
-                content_type = (
-                    response.headers.get("Content-Type", "").split(";", 1)[0].strip()
-                )
-                content = await response.content.read(_MAX_IMAGE_BYTES + 1)
-                break
+        content, content_type, final_url = await _download_image(
+            session,
+            args.url,
+            validate_url,
+        )
     if len(content) > _MAX_IMAGE_BYTES:
         raise WebFetchError("图片超过 8 MiB 限制", details={"url": args.url})
     if not content_type.startswith("image/"):
-        content_type = next(
-            (
-                mimetype
-                for extension, mimetype in (
-                    (".png", "image/png"),
-                    (".jpg", "image/jpeg"),
-                    (".jpeg", "image/jpeg"),
-                    (".webp", "image/webp"),
-                    (".gif", "image/gif"),
-                    (".bmp", "image/bmp"),
-                )
-                if urlsplit(args.url).path.lower().endswith(extension)
-            ),
-            "",
-        )
+        content_type = _content_type_from_url(args.url)
     if not content_type.startswith("image/"):
         raise WebFetchError("目标 URL 不是图片")
 
@@ -183,6 +328,7 @@ async def inspect_image(args: InspectImageArgs, context: ToolContext) -> ToolRes
         ),
         structured_data={
             "requested_url": args.url,
+            "final_url": final_url,
             "content_type": optimized_type,
             "data_url": data_url,
             "image_bytes": len(optimized),

@@ -540,6 +540,14 @@ class OpenAICompatibleAdapter(ModelAdapter):
                     if isinstance(text_delta, str) and text_delta:
                         # 发出文本事件。
                         yield StreamEvent(event_type="text_delta", text=text_delta)
+                    # 推理内容增量。
+                    reasoning_delta = delta.get("reasoning_content")
+                    if isinstance(reasoning_delta, str) and reasoning_delta:
+                        # 单独发送，避免推理链混入最终正文。
+                        yield StreamEvent(
+                            event_type="reasoning_delta",
+                            text=reasoning_delta,
+                        )
                     # 工具调用增量。
                     tool_delta = delta.get("tool_calls")
                     # 逐条透传原始结构，由调用方聚合。
@@ -660,6 +668,8 @@ class OpenAICompatibleAdapter(ModelAdapter):
 
         # 文本片段。
         text_parts: list[str] = []
+        # 推理内容片段。
+        reasoning_parts: list[str] = []
         # 工具调用聚合表，key 是 index。
         tool_buffers: dict[int, dict[str, Any]] = {}
         # 最终 usage。
@@ -672,6 +682,9 @@ class OpenAICompatibleAdapter(ModelAdapter):
             if event.event_type == "text_delta":
                 # 保存片段。
                 text_parts.append(event.text)
+            elif event.event_type == "reasoning_delta":
+                # 保存推理链片段，不混入 final content。
+                reasoning_parts.append(event.text)
             # 聚合工具调用增量。
             elif event.event_type == "tool_call_delta" and event.tool_call:
                 # index 缺省为 0。
@@ -715,10 +728,28 @@ class OpenAICompatibleAdapter(ModelAdapter):
                     }
                 )
             )
+        content = "".join(text_parts) or None
+        reasoning_content = "".join(reasoning_parts) or None
+        empty_content_with_reasoning = bool(
+            (content is None or not content.strip())
+            and reasoning_content is not None
+            and reasoning_content.strip()
+        )
+        if empty_content_with_reasoning:
+            logger.info(
+                "流式响应 content 为空但 reasoning_content 非空 provider={} model={} finish_reason={} empty_content_with_reasoning=True",
+                self.provider_name,
+                self.config.model,
+                finish_reason,
+            )
         # 返回统一响应。
         return ModelResponse(
             # 拼接文本；完全没有文本时为 None。
-            content="".join(text_parts) or None,
+            content=content,
+            # 推理链内容。
+            reasoning_content=reasoning_content,
+            # 空 content 但有推理内容的诊断标记。
+            empty_content_with_reasoning=empty_content_with_reasoning,
             # 工具调用。
             tool_calls=tool_calls,
             # 结束原因。

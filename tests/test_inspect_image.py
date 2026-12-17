@@ -14,7 +14,7 @@ from harness_agent.core.registry import ToolContext, ToolRegistry
 from harness_agent.core.schemas import ModelResponse, ToolCall
 from harness_agent.core.session import SessionManager
 from harness_agent.core.tracing import TraceRecorder
-from harness_agent.tools.inspect_image import InspectImageArgs, inspect_image
+from harness_agent.tools.inspect_image import ImageInspectService, InspectImageArgs, inspect_image
 from tests.helpers import ScriptedModelAdapter
 
 
@@ -87,6 +87,68 @@ class InspectImageTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(result.structured_data["data_url"].startswith("data:image/jpeg;base64,"))
         self.assertGreater(result.structured_data["image_bytes"], 0)
+
+    async def test_image_inspector_reuses_cache_for_same_url(self) -> None:
+        """同一图片 URL 第二次检查应命中缓存，只向服务端发送一次请求。"""
+
+        from PIL import Image
+
+        image = Image.new("RGB", (140, 90), (20, 90, 180))
+        source = io.BytesIO()
+        image.save(source, format="PNG")
+        calls = 0
+        app = web.Application()
+
+        async def image_handler(_request: web.Request) -> web.Response:
+            nonlocal calls
+            calls += 1
+            return web.Response(
+                body=source.getvalue(),
+                content_type="image/png",
+            )
+
+        app.router.add_get("/chart.png", image_handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        image_url = f"http://127.0.0.1:{port}/chart.png"
+        crawler = _TestCrawler()
+        service = ImageInspectService(validate_url=crawler.validate_url)
+        try:
+            first = await inspect_image(
+                InspectImageArgs(url=image_url),
+                ToolContext(
+                    session_id="image-cache-first",
+                    tracer=None,
+                    services={
+                        "crawler": crawler,
+                        "image_inspector": service,
+                    },
+                ),
+            )
+            second = await inspect_image(
+                InspectImageArgs(url=image_url),
+                ToolContext(
+                    session_id="image-cache-second",
+                    tracer=None,
+                    services={
+                        "crawler": crawler,
+                        "image_inspector": service,
+                    },
+                ),
+            )
+        finally:
+            await service.close()
+            await runner.cleanup()
+
+        self.assertEqual(calls, 1)
+        self.assertEqual(
+            first.structured_data["data_url"],
+            second.structured_data["data_url"],
+        )
+        self.assertTrue(second.structured_data["cached"])
 
     async def test_agent_tool_flow_adds_image_to_next_user_message(self) -> None:
         """Agent 执行 inspect_image 后，应将图片注入下一轮用户视觉消息。"""

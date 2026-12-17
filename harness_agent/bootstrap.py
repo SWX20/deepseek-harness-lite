@@ -35,6 +35,7 @@ from harness_agent.storage.base import PageStore
 from harness_agent.storage.factory import create_page_store
 # 爬虫服务与配置。
 from harness_agent.tools.crawler import CrawlService, CrawlerConfig
+from harness_agent.tools.inspect_image import ImageInspectService
 from harness_agent.tools.websearch import (
     BingSearch,
     ChainedExtractor,
@@ -76,8 +77,9 @@ class Runtime:
         # 先关闭 Agent 服务中的搜索后端和正文提取回退服务。
         websearch = self.agent.services.get("websearch")
         url_extractor = self.agent.services.get("url_extractor")
+        image_inspector = self.agent.services.get("image_inspector")
         closed_ids: set[int] = set()
-        for component in (websearch, url_extractor):
+        for component in (websearch, url_extractor, image_inspector):
             close = getattr(component, "close", None)
             if close is not None and id(component) not in closed_ids:
                 closed_ids.add(id(component))
@@ -189,6 +191,10 @@ def build_runtime(
         crawler_config,
         cache_ttl_seconds=settings.crawler_cache_ttl_seconds,
         cache_size=settings.crawler_cache_size,
+    )
+    image_inspector = ImageInspectService(
+        validate_url=crawler.validate_url,
+        timeout_seconds=min(15.0, settings.crawler_timeout_seconds),
     )
     link_checker = LinkChecker(
         timeout_seconds=settings.agent_link_check_timeout_seconds,
@@ -330,6 +336,8 @@ def build_runtime(
         "crawler": crawler,
         # 网页正文提取回退服务。
         "url_extractor": url_extractor,
+        # 网页图片视觉检查服务。
+        "image_inspector": image_inspector,
         # 存储服务。
         "storage": storage,
         # 存储失败是否必须让任务失败。

@@ -1,7 +1,10 @@
 """模型适配器测试，覆盖非流式、SSE 流式和 429 重试。"""
 
 # unittest 标准库。
+import json
 import unittest
+
+from aiohttp import web
 
 # 适配器与配置。
 from harness_agent.adapters.openai_compatible import OpenAICompatibleAdapter
@@ -173,6 +176,62 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.finish_reason, "stop")
         # 释放连接。
         await adapter.close()
+
+    async def test_stream_reasoning_only_marks_empty_content_with_reasoning(self) -> None:
+        """流式 SSE 仅返回 reasoning_content 时，聚合结果应写入诊断标记。"""
+
+        app = web.Application()
+
+        async def chat_handler(request: web.Request) -> web.StreamResponse:
+            await request.json()
+            response = web.StreamResponse(
+                status=200,
+                headers={"Content-Type": "text/event-stream"},
+            )
+            await response.prepare(request)
+            event = {
+                "choices": [
+                    {
+                        "delta": {"reasoning_content": "模型仍在推理，尚未输出最终答案。"},
+                        "finish_reason": "length",
+                    }
+                ]
+            }
+            await response.write(
+                f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
+            )
+            await response.write(b"data: [DONE]\n\n")
+            return response
+
+        app.router.add_post("/v1/chat/completions", chat_handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        adapter = OpenAICompatibleAdapter(
+            ModelAdapterConfig(
+                model="reasoning-stream-model",
+                api_key="test-key",
+                base_url=f"http://127.0.0.1:{port}/v1",
+                timeout_seconds=5,
+                max_retries=0,
+            )
+        )
+        try:
+            response = await adapter.aggregate_stream(
+                ModelRequest(
+                    messages=[ChatMessage(role="user", content="推理测试")],
+                    stream=True,
+                )
+            )
+        finally:
+            await adapter.close()
+            await runner.cleanup()
+
+        self.assertIsNone(response.content)
+        self.assertIn("仍在推理", response.reasoning_content or "")
+        self.assertTrue(response.empty_content_with_reasoning)
 
     async def test_rate_limit_retry(self) -> None:
         """429 会按 Retry-After 重试并最终成功。"""
