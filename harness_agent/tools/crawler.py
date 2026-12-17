@@ -279,6 +279,8 @@ class CrawlService:
         self.cache_ttl_seconds = cache_ttl_seconds
         self.cache_size = cache_size
         self._page_cache: OrderedDict[str, tuple[float, CrawlPage]] = OrderedDict()
+        # 同一规范化 URL 的并发抓取合并为一个真实网络请求。
+        self._inflight: dict[str, asyncio.Future[CrawlPage]] = {}
 
     async def _get_session(self) -> aiohttp.ClientSession:
         """惰性创建共享 aiohttp Session。"""
@@ -352,9 +354,9 @@ class CrawlService:
         max_retries_override: int | None = None,
         focus: str | None = None,
     ) -> CrawlPage:
-        """抓取并清洗一个页面。"""
+        """抓取并清洗一个页面；缓存命中时按本次参数切片后返回。"""
 
-        # 规范化输入 URL。
+        # 规范化输入 URL，normalize_url 会移除 fragment。
         requested_url = normalize_url(raw_url)
         # 限制字符数不能超过全局配置上限，避免模型请求指定超大值。
         effective_max_chars = min(
@@ -362,20 +364,117 @@ class CrawlService:
             max_chars or self.config.max_chars,
         )
         normalized_focus = (focus or "").strip()
-        cache_key = f"{requested_url}|{effective_max_chars}|{normalized_focus}"
-        if self.cache_ttl_seconds > 0 and self.cache_size > 0:
-            cached = self._page_cache.get(cache_key)
-            if cached is not None:
-                stored_at, page = cached
-                if time.monotonic() - stored_at <= self.cache_ttl_seconds:
-                    self._page_cache.move_to_end(cache_key)
-                    return page.model_copy(update={"cached": True, "elapsed_ms": 0})
-                del self._page_cache[cache_key]
-        # 记录任务开始时间。
+        cache_key = requested_url
+
+        cached = self._cache_get(cache_key)
+        if cached is not None:
+            return self._slice_cached_page(
+                cached,
+                max_chars=effective_max_chars,
+                focus=normalized_focus or None,
+                cached=True,
+            )
+
+        future = self._inflight.get(cache_key)
+        if future is None:
+            future = asyncio.get_running_loop().create_future()
+            self._inflight[cache_key] = future
+            asyncio.create_task(
+                self._run_inflight_task(
+                    cache_key,
+                    future,
+                    max_retries_override=max_retries_override,
+                )
+            )
+        full_page = await future
+        return self._slice_cached_page(
+            full_page,
+            max_chars=effective_max_chars,
+            focus=normalized_focus or None,
+            cached=False,
+        )
+
+    def _cache_get(self, cache_key: str) -> CrawlPage | None:
+        """读取未过期的整页缓存并维护 LRU 顺序。"""
+
+        if self.cache_ttl_seconds <= 0 or self.cache_size <= 0:
+            return None
+        cached = self._page_cache.get(cache_key)
+        if cached is None:
+            return None
+        stored_at, page = cached
+        if time.monotonic() - stored_at > self.cache_ttl_seconds:
+            del self._page_cache[cache_key]
+            return None
+        self._page_cache.move_to_end(cache_key)
+        return page
+
+    def _cache_put(self, cache_key: str, page: CrawlPage) -> None:
+        """写入完整提取页并淘汰最早的缓存项。"""
+
+        if self.cache_ttl_seconds <= 0 or self.cache_size <= 0:
+            return
+        self._page_cache[cache_key] = (time.monotonic(), page.model_copy(deep=True))
+        self._page_cache.move_to_end(cache_key)
+        while len(self._page_cache) > self.cache_size:
+            self._page_cache.popitem(last=False)
+
+    def _slice_cached_page(
+        self,
+        full_page: CrawlPage,
+        *,
+        max_chars: int,
+        focus: str | None,
+        cached: bool,
+    ) -> CrawlPage:
+        """从整页 Markdown 中按本次 focus 和 max_chars 做内存切片。"""
+
+        markdown, truncated = extract_focused_markdown(
+            full_page.markdown,
+            focus,
+            max_chars,
+        )
+        return full_page.model_copy(
+            update={
+                "markdown": markdown,
+                "truncated": truncated,
+                "cached": cached,
+                "elapsed_ms": 0 if cached else full_page.elapsed_ms,
+            }
+        )
+
+    async def _run_inflight_task(
+        self,
+        cache_key: str,
+        future: asyncio.Future[CrawlPage],
+        *,
+        max_retries_override: int | None,
+    ) -> None:
+        """执行真实抓取并唤醒所有等待同一 URL 的调用方。"""
+
+        try:
+            full_page = await self._fetch_full_page(
+                cache_key,
+                max_retries_override=max_retries_override,
+            )
+            self._cache_put(cache_key, full_page)
+            future.set_result(full_page)
+        except BaseException as exc:
+            if not future.done():
+                future.set_exception(exc)
+        finally:
+            self._inflight.pop(cache_key, None)
+
+    async def _fetch_full_page(
+        self,
+        requested_url: str,
+        *,
+        max_retries_override: int | None = None,
+    ) -> CrawlPage:
+        """真实抓取、提取并返回完整的整页结果，不按单次请求切片。"""
+
         started = time.monotonic()
-        # 并发信号量覆盖重定向和重试全过程。
         async with self._semaphore:
-            # 最终状态、响应体和 UA 由内部方法返回。
             final_url, status_code, body, content_type, user_agent = (
                 await self._crawl_with_redirects(
                     requested_url,
@@ -397,7 +496,6 @@ class CrawlService:
                 "目标 URL 返回了不支持的 Content-Type",
                 details={"url": final_url, "content_type": content_type},
             )
-        # 解码 bytes。
         decoded_text = self._decode_body(body, content_type)
         if is_plain_or_json and not is_html_content:
             stripped = decoded_text.strip()
@@ -410,36 +508,25 @@ class CrawlService:
                         "content_type": content_type,
                     },
                 )
-            focused_text, truncated = extract_focused_markdown(
-                stripped,
-                normalized_focus or None,
-                effective_max_chars,
-            )
             extracted = ExtractedContent(
                 title="",
                 description="",
-                markdown=focused_text,
+                markdown=stripped,
                 raw_text_length=len(stripped),
-                truncated=truncated,
+                truncated=False,
             )
         else:
-            # 提取 HTML 正文。
             extracted = html_to_markdown(
                 decoded_text,
                 base_url=final_url,
-                max_chars=effective_max_chars,
-                focus=normalized_focus or None,
+                max_chars=self.config.max_chars,
             )
-            # 正文过短且命中验证码特征时判定为反爬。
             if self._looks_like_anti_bot(extracted):
-                # 抛出可识别的反爬异常。
                 raise CrawlAntiBotError(
                     "页面疑似验证码或 JavaScript 访问挑战",
                     details={"url": final_url, "status_code": status_code},
                 )
-            # 正文为空说明页面可能是纯脚本应用，返回明确错误。
             if extracted.raw_text_length < 10:
-                # 空正文不应写入数据库。
                 raise CrawlError(
                     "页面未提取到有效正文",
                     details={
@@ -448,33 +535,17 @@ class CrawlService:
                         "content_type": content_type,
                     },
                 )
-        # 计算耗时。
         elapsed_ms = int((time.monotonic() - started) * 1000)
-        # 返回结构化结果。
-        page = CrawlPage.from_extracted(
-            # 原始规范化 URL。
+        return CrawlPage.from_extracted(
             requested_url=requested_url,
-            # 最终 URL。
             final_url=final_url,
-            # 状态码。
             status_code=status_code,
-            # 提取结果。
             extracted=extracted,
-            # 带时区抓取时间。
             fetched_at=datetime.now(timezone.utc),
-            # 耗时。
             elapsed_ms=elapsed_ms,
-            # 最后一次请求 UA。
             user_agent=user_agent,
-            # 响应体长度。
             response_bytes=len(body),
         )
-        if self.cache_ttl_seconds > 0 and self.cache_size > 0:
-            self._page_cache[cache_key] = (time.monotonic(), page.model_copy(deep=True))
-            self._page_cache.move_to_end(cache_key)
-            while len(self._page_cache) > self.cache_size:
-                self._page_cache.popitem(last=False)
-        return page
 
     async def _crawl_with_redirects(
         self,

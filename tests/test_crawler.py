@@ -2,6 +2,8 @@
 
 from aiohttp import web
 
+# asyncio 用于验证并发 singleflight 请求合并。
+import asyncio
 # unittest 标准库。
 import unittest
 
@@ -201,6 +203,61 @@ class CrawlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("21477", json_page.markdown)
         self.assertTrue(focused_page.truncated)
         self.assertIn("5,733 千美元", focused_page.markdown)
+
+    async def test_concurrent_focus_requests_share_single_network_fetch(self) -> None:
+        """同一 URL 不同 focus/max_chars 并发请求应只产生一次真实 HTTP 抓取。"""
+
+        app = web.Application()
+        calls = 0
+
+        async def long_html_handler(_request: web.Request) -> web.Response:
+            nonlocal calls
+            calls += 1
+            filler = "".join(
+                f"<p>第 {index} 段常规披露内容，用于扩充页面长度，不包含核心关键词。</p>"
+                for index in range(1, 60)
+            )
+            return web.Response(
+                text=(
+                    "<html><head><title>并发抓取缓存测试</title></head><body>"
+                    f"{filler}"
+                    "<p>研发开支：296,870 千美元。</p>"
+                    f"{filler}"
+                    "<p>上市开支：5,733 千美元。</p>"
+                    "</body></html>"
+                ),
+                content_type="text/html",
+                charset="utf-8",
+            )
+
+        app.router.add_get("/long", long_html_handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        crawler = self._crawler()
+        url = f"http://127.0.0.1:{port}/long#section"
+        try:
+            research_page, listing_page = await asyncio.gather(
+                crawler.crawl(
+                    url,
+                    max_chars=900,
+                    focus="研发开支",
+                ),
+                crawler.crawl(
+                    url,
+                    max_chars=1400,
+                    focus="上市开支",
+                ),
+            )
+        finally:
+            await crawler.close()
+            await runner.cleanup()
+
+        self.assertEqual(calls, 1)
+        self.assertIn("296,870 千美元", research_page.markdown)
+        self.assertIn("5,733 千美元", listing_page.markdown)
 
 
 if __name__ == "__main__":
