@@ -284,6 +284,7 @@ class CrawlService:
         self._page_cache: OrderedDict[str, tuple[float, CrawlPage]] = OrderedDict()
         # 同一规范化 URL 的并发抓取合并为一个真实网络请求。
         self._inflight: dict[str, asyncio.Future[CrawlPage]] = {}
+        self._inflight_tasks: set[asyncio.Task[None]] = set()
 
     async def _get_session(self) -> aiohttp.ClientSession:
         """惰性创建共享 aiohttp Session。"""
@@ -318,6 +319,12 @@ class CrawlService:
     async def close(self) -> None:
         """关闭内部 Session；外部注入的 Session 不在这里关闭。"""
 
+        for task in list(self._inflight_tasks):
+            if not task.done():
+                task.cancel()
+        if self._inflight_tasks:
+            await asyncio.gather(*self._inflight_tasks, return_exceptions=True)
+        self._inflight_tasks.clear()
         # 只关闭由本服务创建的 Session。
         if self._session and not self._external_session and not self._session.closed:
             # 等待连接池优雅关闭。
@@ -382,14 +389,16 @@ class CrawlService:
         if future is None:
             future = asyncio.get_running_loop().create_future()
             self._inflight[cache_key] = future
-            asyncio.create_task(
+            task = asyncio.create_task(
                 self._run_inflight_task(
                     cache_key,
                     future,
                     max_retries_override=max_retries_override,
                 )
             )
-        full_page = await future
+            self._inflight_tasks.add(task)
+            task.add_done_callback(self._inflight_tasks.discard)
+        full_page = await asyncio.shield(future)
         return self._slice_cached_page(
             full_page,
             max_chars=effective_max_chars,
@@ -522,7 +531,7 @@ class CrawlService:
             extracted = html_to_markdown(
                 decoded_text,
                 base_url=final_url,
-                max_chars=self.config.max_chars,
+                max_chars=max(self.config.max_chars * 4, 80_000),
             )
             if self._looks_like_anti_bot(extracted):
                 raise CrawlAntiBotError(

@@ -1312,6 +1312,50 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.messages[2].content, first_result)
         self.assertEqual(session.messages[4].content, second_result)
 
+    async def test_visual_tool_message_does_not_split_original_turn(self) -> None:
+        """工具附带的视觉 user 消息不应被误判为新轮次，从而裁掉原题。"""
+
+        session = AgentSession(task="原始题目")
+        session.messages = [
+            ChatMessage(role="user", content="这是原始用户问题，必须保留。"),
+            ChatMessage(
+                role="assistant",
+                content=None,
+                tool_calls=[
+                    ToolCall(id="c1", name="inspect_image", arguments={"url": "https://img.example/a.png"})
+                ],
+            ),
+            ChatMessage(role="tool", tool_call_id="c1", content="图片工具结果"),
+            ChatMessage(
+                role="user",
+                content="![网页图片](data:image/jpeg;base64,AAAA)",
+            ),
+            ChatMessage(
+                role="assistant",
+                content=None,
+                tool_calls=[
+                    ToolCall(id="c2", name="web_fetch", arguments={"url": "https://example.com"})
+                ],
+            ),
+            ChatMessage(
+                role="tool",
+                tool_call_id="c2",
+                content="网页工具结果" + ("正文" * 1200),
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            agent = Agent(
+                adapter=ScriptedModelAdapter([]),
+                registry=ToolRegistry(),
+                sessions=SessionManager(),
+                trace_factory=lambda sid: TraceRecorder(temp_dir, sid),
+                config=AgentConfig(max_context_chars=4000),
+            )
+            removed = agent._trim_context(session)
+
+        self.assertEqual(removed, 0)
+        self.assertEqual(session.messages[0].content, "这是原始用户问题，必须保留。")
+
     async def test_trace_recorder_redacts_image_data_url(self) -> None:
         """tracing JSONL 中只能保留图片占位符，不得出现原始 Base64。"""
 

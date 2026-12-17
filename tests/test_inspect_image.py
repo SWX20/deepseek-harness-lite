@@ -3,9 +3,11 @@
 import io
 import tempfile
 import unittest
+from types import SimpleNamespace
 
 from aiohttp import web
 
+from harness_agent.core.exceptions import WebFetchError
 from harness_agent.core.agent import Agent, AgentConfig
 from harness_agent.core.presets import get_tool_preset
 from harness_agent.core.registry import ToolContext, ToolRegistry
@@ -21,6 +23,31 @@ class _TestCrawler:
 
     async def validate_url(self, raw_url: str) -> str:
         return raw_url
+
+
+class _RejectPrivateRedirectCrawler:
+    async def validate_url(self, raw_url: str) -> str:
+        if raw_url.endswith("/private"):
+            raise WebFetchError("redirect blocked for SSRF")
+        return raw_url
+
+
+class _ToolCrawler(_TestCrawler):
+    def __init__(self) -> None:
+        self.config = SimpleNamespace(max_chars=12000, timeout_seconds=2)
+
+    async def crawl(self, raw_url, *, max_chars=None, focus=None, max_retries_override=None):
+        return SimpleNamespace(
+            requested_url=raw_url,
+            final_url=raw_url,
+            status_code=200,
+            title="Article",
+            markdown="页面正文用于并发工具顺序测试。",
+            truncated=False,
+            cached=False,
+            elapsed_ms=1,
+            images=[],
+        )
 
 
 class InspectImageTests(unittest.IsolatedAsyncioTestCase):
@@ -125,6 +152,107 @@ class InspectImageTests(unittest.IsolatedAsyncioTestCase):
             and (message.content or "").startswith("![网页图片](data:image/")
         ]
         self.assertEqual(len(image_messages), 1)
+
+    async def test_redirect_to_private_address_is_blocked(self) -> None:
+        """302 跳转到内网地址时应被 URL 安全校验拦截。"""
+
+        app = web.Application()
+
+        async def redirect_handler(_request: web.Request) -> web.Response:
+            return web.Response(
+                status=302,
+                headers={"Location": "/private"},
+            )
+
+        app.router.add_get("/redirect", redirect_handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        try:
+            with self.assertRaises(WebFetchError):
+                await inspect_image(
+                    InspectImageArgs(url=f"http://127.0.0.1:{port}/redirect"),
+                    ToolContext(
+                        session_id="redirect-block",
+                        tracer=None,
+                        services={"crawler": _RejectPrivateRedirectCrawler()},
+                    ),
+                )
+        finally:
+            await runner.cleanup()
+
+    async def test_concurrent_tool_image_message_is_after_all_tool_messages(self) -> None:
+        """并发 inspect_image + web_fetch 时，视觉用户消息必须位于所有 tool 消息之后。"""
+
+        from PIL import Image
+
+        image = Image.new("RGB", (150, 100), (20, 90, 120))
+        source = io.BytesIO()
+        image.save(source, format="PNG")
+        app = web.Application()
+
+        async def image_handler(_request: web.Request) -> web.Response:
+            return web.Response(body=source.getvalue(), content_type="image/png")
+
+        app.router.add_get("/chart.png", image_handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        image_url = f"http://127.0.0.1:{port}/chart.png"
+        article_url = f"http://127.0.0.1:{port}/article"
+        adapter = ScriptedModelAdapter(
+            [
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(id="img-1", name="inspect_image", arguments={"url": image_url}),
+                        ToolCall(id="web-1", name="web_fetch", arguments={"url": article_url}),
+                    ],
+                    finish_reason="tool_calls",
+                ),
+                ModelResponse(content="已完成图片和网页并发检查。", finish_reason="stop"),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            registry = ToolRegistry()
+            registry.discover("harness_agent.tools")
+            registry.activate_preset(get_tool_preset("runner"))
+            agent = Agent(
+                adapter=adapter,
+                registry=registry,
+                sessions=SessionManager(),
+                trace_factory=lambda sid: TraceRecorder(temp_dir, sid),
+                config=AgentConfig(max_steps=3, timeout_seconds=5),
+                services={"crawler": _ToolCrawler()},
+            )
+            result = await agent.run("并发检查图片和网页")
+        await runner.cleanup()
+
+        self.assertTrue(result.success)
+        messages = adapter.requests[1].messages
+        tool_messages = [
+            message for message in messages if message.role == "tool"
+        ]
+        image_messages = [
+            message
+            for message in messages
+            if message.role == "user"
+            and (message.content or "").startswith("![网页图片](data:image/")
+        ]
+        self.assertEqual(len(tool_messages), 2)
+        self.assertEqual(len(image_messages), 1)
+        self.assertLess(
+            max(index for index, message in enumerate(messages) if message.role == "tool"),
+            next(
+                index
+                for index, message in enumerate(messages)
+                if message.role == "user"
+                and (message.content or "").startswith("![网页图片](data:image/")
+            ),
+        )
 
 
 if __name__ == "__main__":

@@ -554,6 +554,7 @@ class Agent:
                     tool_name=call.name,
                     reason=reason,
                 )
+            image_urls: list[str] = []
             for record in (record_by_id[call.id] for call in response.tool_calls):
                 session.record_tool(record)
                 session.add_message(
@@ -567,12 +568,14 @@ class Agent:
                 if record.success and record.tool_name == "inspect_image":
                     image_url = record.structured_data.get("data_url")
                     if isinstance(image_url, str) and image_url.startswith("data:image/"):
-                        session.add_message(
-                            ChatMessage(
-                                role="user",
-                                content=f"![网页图片]({image_url})",
-                            )
-                        )
+                        image_urls.append(image_url)
+            if image_urls:
+                image_blocks = "\n".join(
+                    f"![网页图片]({image_url})" for image_url in image_urls
+                )
+                session.add_message(
+                    ChatMessage(role="user", content=image_blocks)
+                )
             # 单一字段题拿到原文后继续搜索通常只会拖慢并引入噪声；
             # 按题目输出契约立即进入无工具收尾。
             if self._should_force_after_tool_results(user_message, session):
@@ -1396,7 +1399,12 @@ class Agent:
             return
 
         last_user = max(
-            (index for index, message in enumerate(messages) if message.role == "user"),
+            (
+                index
+                for index, message in enumerate(messages)
+                if message.role == "user"
+                and not (message.content or "").startswith("![网页图片](")
+            ),
             default=-1,
         )
         batches: list[list[int]] = []
@@ -1437,7 +1445,10 @@ class Agent:
         if self._context_size(messages) <= self.config.max_context_chars:
             return 0
         user_indices = [
-            position for position, message in enumerate(messages) if message.role == "user"
+            position
+            for position, message in enumerate(messages)
+            if message.role == "user"
+            and not (message.content or "").startswith("![网页图片](")
         ]
         if not user_indices:
             return 0

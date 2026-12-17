@@ -2,7 +2,7 @@
 
 import base64
 import io
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import aiohttp
 from loguru import logger
@@ -116,24 +116,39 @@ async def inspect_image(args: InspectImageArgs, context: ToolContext) -> ToolRes
         timeout=timeout,
         trust_env=True,
     ) as session:
-        async with session.get(
-            args.url,
-            headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (compatible; DeepSeekHarnessLite/0.1)"
-                ),
-                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-            },
-        ) as response:
-            if response.status != 200:
-                raise WebFetchError(
-                    f"图片下载失败，HTTP {response.status}",
-                    details={"url": args.url, "status_code": response.status},
+        current_url = args.url
+        content_type = ""
+        content = b""
+        for redirect_index in range(6):
+            async with session.get(
+                current_url,
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (compatible; DeepSeekHarnessLite/0.1)"
+                    ),
+                    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                },
+                allow_redirects=False,
+            ) as response:
+                if response.status in {301, 302, 303, 307, 308}:
+                    if redirect_index >= 5:
+                        raise WebFetchError("图片重定向次数超过上限")
+                    location = response.headers.get("Location", "")
+                    if not location:
+                        raise WebFetchError("图片重定向缺少 Location")
+                    current_url = urljoin(current_url, location)
+                    await validate_url(current_url)
+                    continue
+                if response.status != 200:
+                    raise WebFetchError(
+                        f"图片下载失败，HTTP {response.status}",
+                        details={"url": current_url, "status_code": response.status},
+                    )
+                content_type = (
+                    response.headers.get("Content-Type", "").split(";", 1)[0].strip()
                 )
-            content_type = (
-                response.headers.get("Content-Type", "").split(";", 1)[0].strip()
-            )
-            content = await response.content.read(_MAX_IMAGE_BYTES + 1)
+                content = await response.content.read(_MAX_IMAGE_BYTES + 1)
+                break
     if len(content) > _MAX_IMAGE_BYTES:
         raise WebFetchError("图片超过 8 MiB 限制", details={"url": args.url})
     if not content_type.startswith("image/"):

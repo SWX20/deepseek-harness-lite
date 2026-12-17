@@ -2,6 +2,7 @@
 
 import asyncio
 import unittest
+from types import SimpleNamespace
 
 from harness_agent.core.presets import get_tool_preset
 from harness_agent.core.registry import ToolContext, ToolRegistry
@@ -388,6 +389,46 @@ class WebFetchToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("焦点命中：上市开支", direct.content)
         self.assertEqual(extractor.calls[0]["focus"], "Listing expenses")
         self.assertIn("回退命中：Listing expenses", fallback.content)
+
+    async def test_web_fetch_content_includes_page_image_urls(self) -> None:
+        """web_fetch 返回文本应列出页面关键图片，供模型决定是否继续 inspect_image。"""
+
+        class ImageCrawler:
+            config = CrawlerConfig(allow_private_network=True, max_chars=12000)
+
+            async def validate_url(self, raw_url: str) -> str:
+                return raw_url
+
+            async def crawl(self, raw_url, *, max_chars=None, focus=None, max_retries_override=None):
+                return SimpleNamespace(
+                    requested_url=raw_url,
+                    final_url=raw_url,
+                    status_code=200,
+                    title="图片页面",
+                    markdown="页面正文。",
+                    truncated=False,
+                    cached=False,
+                    elapsed_ms=1,
+                    images=[
+                        {"url": "https://img.example/chart.png", "alt": "营收图表"},
+                    ],
+                )
+
+        registry = ToolRegistry()
+        registry.discover("harness_agent.tools")
+        registry.activate_preset(get_tool_preset("research"))
+        result = await registry.execute(
+            "web_fetch",
+            {"url": "https://example.org/report", "max_chars": 2000},
+            ToolContext(
+                session_id="image-list-test",
+                tracer=NoopTracer(),
+                services={"crawler": ImageCrawler()},
+            ),
+        )
+
+        self.assertIn("页面关键图片", result.content)
+        self.assertIn("[营收图表](https://img.example/chart.png)", result.content)
 
 
 if __name__ == "__main__":

@@ -259,6 +259,89 @@ class CrawlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("296,870 千美元", research_page.markdown)
         self.assertIn("5,733 千美元", listing_page.markdown)
 
+    async def test_singleflight_waiter_cancel_does_not_cancel_first_request(self) -> None:
+        """并发等待方取消时，不应连带取消共享抓取任务。"""
+
+        app = web.Application()
+        calls = 0
+
+        async def slow_handler(_request: web.Request) -> web.Response:
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0.12)
+            return web.Response(
+                text="<article><p>共享抓取结果正文内容足够长，可以正常提取页面。</p></article>",
+                content_type="text/html",
+                charset="utf-8",
+            )
+
+        app.router.add_get("/slow", slow_handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        crawler = self._crawler()
+        try:
+            first = asyncio.create_task(crawler.crawl(f"http://127.0.0.1:{port}/slow"))
+            await asyncio.sleep(0.02)
+            second = asyncio.create_task(crawler.crawl(f"http://127.0.0.1:{port}/slow"))
+            await asyncio.sleep(0.02)
+            second.cancel()
+            page = await first
+        finally:
+            await crawler.close()
+            await runner.cleanup()
+
+        self.assertEqual(calls, 1)
+        self.assertIn("共享抓取结果正文", page.markdown)
+
+    async def test_long_page_first_small_request_keeps_tail_for_later_focus(self) -> None:
+        """首次用小 max_chars 抓取后，页尾内容仍应保留供后续 focus 请求命中。"""
+
+        app = web.Application()
+
+        async def long_handler(_request: web.Request) -> web.Response:
+            filler = "".join(
+                f"<p>第 {index} 段普通内容，用于让页面超过首次请求截断长度。</p>"
+                for index in range(1, 60)
+            )
+            return web.Response(
+                text=(
+                    "<article>"
+                    f"{filler}"
+                    "<p>页尾关键数据：上市开支 5,733 千美元。</p>"
+                    "</article>"
+                ),
+                content_type="text/html",
+                charset="utf-8",
+            )
+
+        app.router.add_get("/long", long_handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        crawler = self._crawler()
+        try:
+            first = await crawler.crawl(
+                f"http://127.0.0.1:{port}/long",
+                max_chars=1000,
+            )
+            second = await crawler.crawl(
+                f"http://127.0.0.1:{port}/long",
+                max_chars=1200,
+                focus="上市开支",
+            )
+        finally:
+            await crawler.close()
+            await runner.cleanup()
+
+        self.assertFalse(first.cached)
+        self.assertTrue(second.cached)
+        self.assertIn("5,733 千美元", second.markdown)
+
 
 if __name__ == "__main__":
     # 直接运行。

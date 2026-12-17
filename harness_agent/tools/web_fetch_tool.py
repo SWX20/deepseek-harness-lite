@@ -51,6 +51,23 @@ def _image_attachment_result(url: str) -> ToolResult:
     )
 
 
+def _append_image_list(content: str, images: list[dict[str, object]] | None) -> str:
+    """在正文末尾附加模型可继续 inspect_image 的关键图片列表。"""
+
+    if not images:
+        return content
+    lines = ["\n\n页面关键图片："]
+    for index, image in enumerate(images[:8], start=1):
+        if not isinstance(image, dict):
+            continue
+        url = str(image.get("url") or "")
+        if not url:
+            continue
+        title = str(image.get("alt") or "").strip() or "图片"
+        lines.append(f"{index}. [{title}]({url})")
+    return content + "\n".join(lines)
+
+
 class WebFetchArgs(BaseModel):
     """web_fetch 工具参数。"""
 
@@ -187,6 +204,7 @@ async def web_fetch(args: WebFetchArgs, context: ToolContext) -> ToolResult:
             f"提取方式：{extractor_name} 回退\n\n"
             f"{markdown}"
         )
+        content = _append_image_list(content, extracted.get("images"))
         return ToolResult(
             content=content,
             structured_data={
@@ -211,6 +229,7 @@ async def web_fetch(args: WebFetchArgs, context: ToolContext) -> ToolResult:
         f"HTTP 状态：{page.status_code}\n\n"
         f"{page.markdown}"
     )
+    content = _append_image_list(content, page.images)
     return ToolResult(
         content=content,
         structured_data={
