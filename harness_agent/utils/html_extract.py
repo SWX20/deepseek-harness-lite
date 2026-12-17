@@ -188,6 +188,8 @@ class ExtractedContent(BaseModel):
     raw_text_length: int = 0
     # 是否发生截断。
     truncated: bool = False
+    # 正文区保留的关键图片，最多 8 张；每项包含 url、alt，可选尺寸信息。
+    images: list[dict[str, Any]] = Field(default_factory=list)
 
 
 def _attr(node: _Node, name: str) -> str:
@@ -223,6 +225,35 @@ def _is_hidden(node: _Node) -> bool:
     return "display:none" in style or "visibility:hidden" in style
 
 
+def _is_decorative_image(node: _Node) -> bool:
+    """过滤 icon、头像、Logo、spacer 和 1x1 像素图。"""
+
+    if node.tag != "img":
+        return False
+    tokens = _class_tokens(node) | set(
+        re.split(r"[^a-z0-9]+", (_attr(node, "alt") or "").lower())
+    )
+    if tokens & {
+        "icon",
+        "icons",
+        "avatar",
+        "logo",
+        "spacer",
+        "pixel",
+        "pixelated",
+    }:
+        return True
+    try:
+        width = int(_attr(node, "width") or 0)
+        height = int(_attr(node, "height") or 0)
+    except ValueError:
+        width = height = 0
+    if width == 1 and height == 1:
+        return True
+    style = _attr(node, "style").lower().replace(" ", "")
+    return "width:1px" in style and "height:1px" in style
+
+
 def _should_remove(node: _Node) -> bool:
     """判断非根节点是否属于脚本、广告或页面导航。"""
 
@@ -232,6 +263,8 @@ def _should_remove(node: _Node) -> bool:
     # 标签黑名单优先级最高。
     if node.tag in BLOCKED_TAGS:
         # 整棵子树都不需要。
+        return True
+    if _is_decorative_image(node):
         return True
     # 隐藏节点不应作为正文。
     if _is_hidden(node):
@@ -628,6 +661,39 @@ def _render_table(node: _Node, base_url: str) -> str:
     return "\n".join(lines)
 
 
+def _extract_images(root: _Node, base_url: str) -> list[dict[str, Any]]:
+    """收集正文区关键图片并转为绝对 URL，最多保留 8 张。"""
+
+    images: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for node in _iter_nodes(root):
+        if node.tag != "img":
+            continue
+        src = _resolve_href(base_url, _attr(node, "src"))
+        if not src or not src.lower().startswith(("http://", "https://")):
+            continue
+        if src in seen:
+            continue
+        seen.add(src)
+        item: dict[str, Any] = {
+            "url": src,
+            "alt": _attr(node, "alt").strip(),
+        }
+        try:
+            width = int(_attr(node, "width") or 0)
+            height = int(_attr(node, "height") or 0)
+        except ValueError:
+            width = height = 0
+        if width > 0:
+            item["width"] = width
+        if height > 0:
+            item["height"] = height
+        images.append(item)
+        if len(images) >= 8:
+            break
+    return images
+
+
 def _normalize_markdown(markdown: str) -> str:
     """清理多余空行并保证段落间距稳定。"""
 
@@ -855,6 +921,8 @@ def html_to_markdown(
     _clean_tree(parser.root, is_root=True)
     # 选择正文根。
     content_root = _choose_content_root(parser.root)
+    # 正文区图片统一转绝对 URL 并过滤装饰小图。
+    images = _extract_images(content_root, base_url)
     # 渲染 Markdown。
     markdown = _render_node(content_root, base_url)
     # 规范化空行。
@@ -883,5 +951,7 @@ def html_to_markdown(
         raw_text_length=raw_length,
         # 截断标记。
         truncated=truncated,
+        # 正文关键图片。
+        images=images,
     )
 

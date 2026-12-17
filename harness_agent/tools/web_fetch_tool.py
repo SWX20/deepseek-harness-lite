@@ -200,6 +200,7 @@ async def web_fetch(args: WebFetchArgs, context: ToolContext) -> ToolResult:
                 "fallback": extractor_name,
                 "requested_max_chars": args.max_chars,
                 "effective_max_chars": effective_max_chars,
+                "images": extracted.get("images", []),
             },
         )
 
@@ -223,5 +224,6 @@ async def web_fetch(args: WebFetchArgs, context: ToolContext) -> ToolResult:
             "elapsed_ms": page.elapsed_ms,
             "requested_max_chars": args.max_chars,
             "effective_max_chars": effective_max_chars,
+            "images": page.images,
         },
     )

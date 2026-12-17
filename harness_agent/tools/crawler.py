@@ -136,6 +136,8 @@ class CrawlPage(BaseModel):
     response_bytes: int
     # 本次结果是否来自进程内缓存。
     cached: bool = False
+    # 正文区保留的关键图片元数据。
+    images: list[dict[str, Any]] = Field(default_factory=list)
 
     @classmethod
     def from_extracted(
@@ -184,6 +186,8 @@ class CrawlPage(BaseModel):
             content_hash=content_hash,
             # 响应字节数。
             response_bytes=response_bytes,
+            # 正文关键图片。
+            images=extracted.images,
         )
 
 

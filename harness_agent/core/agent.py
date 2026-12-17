@@ -562,6 +562,15 @@ class Agent:
                         name=record.tool_name,
                     )
                 )
+                if record.success and record.tool_name == "inspect_image":
+                    image_url = record.structured_data.get("data_url")
+                    if isinstance(image_url, str) and image_url.startswith("data:image/"):
+                        session.add_message(
+                            ChatMessage(
+                                role="user",
+                                content=f"![网页图片]({image_url})",
+                            )
+                        )
             # 单一字段题拿到原文后继续搜索通常只会拖慢并引入噪声；
             # 按题目输出契约立即进入无工具收尾。
             if self._should_force_after_tool_results(user_message, session):

@@ -42,6 +42,32 @@ class HTMLExtractTests(unittest.TestCase):
         # 代码块保留。
         self.assertIn('print("hello")', result.markdown)
 
+    def test_content_images_are_kept_and_decorative_images_filtered(self) -> None:
+        """正文图表应转绝对 URL 保留，icon/avatar/1x1 像素图应被过滤。"""
+
+        html = (
+            "<html><head><title>图表页面</title></head><body>"
+            "<article>"
+            "<h1>公司营收分析</h1>"
+            "<p>下面这张图展示了公司过去三年的收入增长情况，需要结合图表解读后续问题。</p>"
+            '<img src="/charts/revenue.png" alt="营收趋势图">'
+            '<img class="icon avatar" src="/avatars/me.png" width="1" height="1" alt="头像">'
+            '<img class="logo" src="/images/logo.png" alt="公司 Logo">'
+            '<img class="spacer" src="/images/spacer.gif">'
+            "<p>这是图表之后的正文段落，足以让提取器把当前 article 判定为有效正文区域。</p>"
+            "</article></body></html>"
+        )
+
+        result = html_to_markdown(html, base_url="https://example.com/report/")
+
+        self.assertEqual(len(result.images), 1)
+        self.assertEqual(result.images[0]["url"], "https://example.com/charts/revenue.png")
+        self.assertEqual(result.images[0]["alt"], "营收趋势图")
+        self.assertIn("![营收趋势图](https://example.com/charts/revenue.png)", result.markdown)
+        self.assertNotIn("/avatars/me.png", result.markdown)
+        self.assertNotIn("/images/logo.png", result.markdown)
+        self.assertNotIn("/images/spacer.gif", result.markdown)
+
     def test_truncate_markdown(self) -> None:
         """超长正文按字符上限截断并添加标记。"""
 

@@ -75,7 +75,10 @@ class ToolPresetTests(unittest.IsolatedAsyncioTestCase):
         """非交互 Runner 模式不持久化网页，应精简移除冗余的 crawl_webpage 工具。"""
 
         preset = get_tool_preset("runner")
-        self.assertEqual(preset.tool_names, ("websearch", "web_fetch", "write_file"))
+        self.assertEqual(
+            preset.tool_names,
+            ("websearch", "web_fetch", "write_file", "inspect_image"),
+        )
 
     def test_tavily_backend_requires_api_key(self) -> None:
         """选择 Tavily 时必须提供 API Key。"""
@@ -112,7 +115,7 @@ class ToolPresetTests(unittest.IsolatedAsyncioTestCase):
             try:
                 self.assertEqual(
                     [spec.name for spec in runtime.registry.list_specs()],
-                    ["websearch", "web_fetch", "crawl_webpage"],
+                    ["websearch", "web_fetch", "crawl_webpage", "inspect_image"],
                 )
                 self.assertEqual(
                     [backend.name for backend in runtime.agent.services["websearch"].backends],
