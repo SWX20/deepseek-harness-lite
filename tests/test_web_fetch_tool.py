@@ -159,6 +159,60 @@ class WebFetchToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("回退页面标题", result.content)
         self.assertIn("这是通过提取回退拿到的正文内容。", result.content)
 
+    async def test_web_fetch_fallback_includes_page_image_urls(self) -> None:
+        """提取回退返回 images 时，web_fetch 应在正文末尾透出关键图片列表。"""
+
+        class ForbiddenCrawler:
+            config = CrawlerConfig(allow_private_network=True)
+
+            async def validate_url(self, raw_url: str) -> str:
+                return raw_url
+
+            async def crawl(self, raw_url: str, *, max_chars: int | None = None):
+                raise CrawlForbiddenError("目标网站拒绝访问（403）")
+
+        class ImageExtractor:
+            async def extract(self, url: str, *, max_chars: int = 12000):
+                return {
+                    "url": url,
+                    "title": "图表页",
+                    "markdown": "正文中包含关键经营数据。",
+                    "truncated": False,
+                    "cached": False,
+                    "fallback": "tavily_extract",
+                    "images": [
+                        {"url": "https://example.org/charts/revenue.png", "alt": "营收趋势图"},
+                        {"url": "https://example.org/charts/logo.png", "alt": "Logo"},
+                    ],
+                }
+
+        registry = ToolRegistry()
+        registry.discover("harness_agent.tools")
+        registry.activate_preset(get_tool_preset("research"))
+        result = await registry.execute(
+            "web_fetch",
+            {"url": "https://example.org/protected", "max_chars": 2000},
+            ToolContext(
+                session_id="fallback-image-list-test",
+                tracer=NoopTracer(),
+                services={
+                    "crawler": ForbiddenCrawler(),
+                    "url_extractor": ImageExtractor(),
+                },
+            ),
+        )
+
+        self.assertEqual(result.structured_data["fallback"], "tavily_extract")
+        self.assertIn("页面关键图片：", result.content)
+        self.assertIn("[营收趋势图](https://example.org/charts/revenue.png)", result.content)
+        self.assertEqual(
+            result.structured_data["images"],
+            [
+                {"url": "https://example.org/charts/revenue.png", "alt": "营收趋势图"},
+                {"url": "https://example.org/charts/logo.png", "alt": "Logo"},
+            ],
+        )
+
     async def test_web_fetch_blocks_image_attachment_without_external_extractor(self) -> None:
         """图片附件链接应提示直接观察视觉输入，且绝不外发给第三方提取接口。"""
 

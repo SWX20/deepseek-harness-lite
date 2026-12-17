@@ -6,6 +6,7 @@ import json
 import re
 import time
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 from loguru import logger
 
@@ -26,6 +27,17 @@ _IMAGE_ONLY_LINE_RE = re.compile(
     r"^\s*(?:!\[[^\]]*\]\([^)]+\)|\[!\[[^\]]*\]\([^)]+\)\]\([^)]+\))\s*$"
 )
 _MARKDOWN_LINK_RE = re.compile(r"\[[^\]]*\]\([^)]+\)")
+_MARKDOWN_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)\)")
+_IMAGE_BLOCKED_TOKENS = {
+    "avatar",
+    "badge",
+    "icon",
+    "icons",
+    "logo",
+    "pixel",
+    "pixelated",
+    "spacer",
+}
 _INVALID_PAGE_KEYWORDS = (
     "page not found",
     "404 not found",
@@ -37,6 +49,47 @@ _INVALID_PAGE_KEYWORDS = (
     "请开启javascript",
     "请启用javascript",
 )
+
+
+def _image_tokens(alt: str, url: str) -> set[str]:
+    """从图片 alt 和 URL 中提取用于装饰图过滤的小写词元。"""
+
+    raw = f"{alt}\n{url}"
+    return set(re.split(r"[^a-z0-9]+", raw.lower()))
+
+
+def extract_markdown_images(
+    markdown: str,
+    page_url: str,
+    *,
+    limit: int = 8,
+) -> list[dict[str, str]]:
+    """从原始 Markdown 提取关键图片，返回绝对 HTTP(S) URL 并过滤装饰图。"""
+
+    images: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for alt, raw_url in _MARKDOWN_IMAGE_RE.findall(markdown or ""):
+        try:
+            absolute_url = urljoin(page_url, raw_url.strip())
+            parsed = urlsplit(absolute_url)
+        except ValueError:
+            continue
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            continue
+        if absolute_url in seen:
+            continue
+        tokens = _image_tokens(alt, absolute_url)
+        if tokens & _IMAGE_BLOCKED_TOKENS:
+            continue
+        path = parsed.path.lower()
+        if "1x1" in path or ".ico" in path:
+            continue
+
+        seen.add(absolute_url)
+        images.append({"url": absolute_url, "alt": " ".join(alt.split())})
+        if len(images) >= limit:
+            break
+    return images
 
 
 def _clean_extracted_markdown(text: str) -> str:
@@ -143,6 +196,15 @@ class FirecrawlExtractor:
 
         cached = self._cache_get(url)
         if cached is not None:
+            cached_images = cached.get("images")
+            images = (
+                list(cached_images)
+                if isinstance(cached_images, list)
+                else extract_markdown_images(
+                    str(cached.get("markdown") or ""),
+                    url,
+                )
+            )
             markdown, truncated = extract_focused_markdown(
                 str(cached.get("markdown") or ""),
                 focus,
@@ -155,6 +217,7 @@ class FirecrawlExtractor:
                 "truncated": truncated,
                 "cached": True,
                 "fallback": "firecrawl_scrape",
+                "images": images,
             }
 
         request_payload = {
@@ -194,6 +257,10 @@ class FirecrawlExtractor:
         if not isinstance(markdown, str) or not markdown.strip():
             return None
         metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+        images = extract_markdown_images(
+            markdown,
+            str(data.get("url") or url),
+        )
         markdown, truncated = extract_focused_markdown(
             markdown,
             focus,
@@ -206,6 +273,7 @@ class FirecrawlExtractor:
             "truncated": truncated,
             "cached": False,
             "fallback": "firecrawl_scrape",
+            "images": images,
         }
         self._cache_put(url, result)
         return result
@@ -311,6 +379,15 @@ class TavilyExtractor:
 
         cached = self._cache_get(url)
         if cached is not None:
+            cached_images = cached.get("images")
+            images = (
+                list(cached_images)
+                if isinstance(cached_images, list)
+                else extract_markdown_images(
+                    str(cached.get("markdown") or ""),
+                    url,
+                )
+            )
             markdown, truncated = self._truncate_markdown(
                 str(cached.get("markdown") or ""),
                 max_chars,
@@ -323,6 +400,7 @@ class TavilyExtractor:
                 "truncated": truncated,
                 "cached": True,
                 "fallback": "tavily_extract",
+                "images": images,
             }
 
         request_payload: dict[str, object] = {
@@ -373,10 +451,15 @@ class TavilyExtractor:
                     title,
                 )
                 return None
+            images = extract_markdown_images(
+                raw_content,
+                str(item.get("url") or url),
+            )
             extracted_item = {
                 "url": str(item.get("url") or url),
                 "title": title,
                 "markdown": cleaned,
+                "images": images,
             }
             self._cache_put(url, extracted_item)
             markdown, truncated = self._truncate_markdown(cleaned, max_chars, focus)
@@ -387,6 +470,7 @@ class TavilyExtractor:
                 "truncated": truncated,
                 "cached": False,
                 "fallback": "tavily_extract",
+                "images": images,
             }
         return None
 

@@ -1020,6 +1020,63 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.extract_calls, 1)
         self.assertIn("完整正文内容", first["markdown"])
 
+    async def test_tavily_extractor_preserves_images_and_filters_decorative_assets(self) -> None:
+        """Tavily 回退正文应保留内容图片，并过滤 logo/icon 等装饰资源。"""
+
+        app = web.Application()
+
+        async def handler(request: web.Request) -> web.Response:
+            payload = await request.json()
+            return web.json_response(
+                {
+                    "results": [
+                        {
+                            "url": payload["urls"][0],
+                            "title": "Chart Page",
+                            "raw_content": (
+                                "正文内容。\n\n"
+                                "![营收趋势图](https://example.org/charts/revenue.png)\n"
+                                "![Logo](https://example.org/logo.png)\n"
+                                "![图标](/assets/icon.png)\n"
+                                "![相对走势图](/charts/relative.png)"
+                            ),
+                        }
+                    ]
+                }
+            )
+
+        app.router.add_post("/api/extract", handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        try:
+            extractor = self.track_client(
+                TavilyExtractor(
+                    api_key="test-key",
+                    endpoint=f"http://127.0.0.1:{port}/api/extract",
+                    timeout_seconds=2,
+                )
+            )
+            result = await extractor.extract(
+                "https://example.org/report",
+                max_chars=1000,
+            )
+        finally:
+            await runner.cleanup()
+
+        self.assertIsNotNone(result)
+        image_urls = [item["url"] for item in result["images"]]
+        self.assertEqual(
+            image_urls,
+            [
+                "https://example.org/charts/revenue.png",
+                "https://example.org/charts/relative.png",
+            ],
+        )
+        self.assertEqual(result["images"][0]["alt"], "营收趋势图")
+
     async def test_websearch_prefetch_falls_back_to_second_result_when_first_fails(self) -> None:
         """首条搜索结果直连失败时，预读应顺延读取下一条可用候选。"""
 
