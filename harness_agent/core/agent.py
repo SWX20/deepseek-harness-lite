@@ -332,6 +332,7 @@ class Agent:
                     tracer=tracer,
                     on_text=on_text,
                     reason="接近任务时间上限，请立即基于已有工具结果收尾作答",
+                    deadline=deadline,
                 )
             # 累加模型调用次数。
             session.model_calls = iteration
@@ -416,6 +417,7 @@ class Agent:
                         on_text=on_text,
                         reason=reason,
                         max_tokens_override=fallback_max_tokens,
+                        deadline=deadline,
                     )
                 answer = response.content.strip()
                 # 复杂多跳或长流程回答且剩余时间充足时再做一次事实核验，修正缺少依据或冲突遗漏的陈述。
@@ -572,6 +574,7 @@ class Agent:
                     tracer=tracer,
                     on_text=on_text,
                     reason="任务要求简短字段，已取得网页原文，请直接按题目格式作答",
+                    deadline=deadline,
                 )
             if limited:
                 await tracer.emit(
@@ -591,6 +594,7 @@ class Agent:
                         tracer=tracer,
                         on_text=on_text,
                         reason="搜索或网页读取次数已达上限",
+                        deadline=deadline,
                     )
         # 所有轮次都用于工具调用。只要已经拿到工具结果，就强制模型收尾作答。
         if session.tool_history:
@@ -603,6 +607,7 @@ class Agent:
                 session=session,
                 tracer=tracer,
                 on_text=on_text,
+                deadline=deadline,
             )
         # 没有任何工具结果时只能返回失败。
         raise AgentMaxStepsError(
@@ -998,6 +1003,7 @@ class Agent:
         on_text: Callable[[str], None] | None,
         reason: str = "工具调用轮数已达上限",
         max_tokens_override: int | None = None,
+        deadline: float | None = None,
     ) -> str:
         """工具轮数耗尽后禁用工具，要求模型基于已有结果给出最终答案。"""
 
@@ -1006,65 +1012,116 @@ class Agent:
             role="user",
             content=(
                 f"{reason}。请只依据当前对话中已经获得的工具结果"
-                "直接给出最终答案，不要再请求工具。即使所有工具都失败，也必须"
+                "直接给出最终答案，不要再请求工具。请精简思考路径，立即输出"
+                "最终答案，不要冗长复述已有内容。即使所有工具都失败，也必须"
                 "基于你已有的知识给出尽可能准确的回答，并明确标注未能联网核实、"
                 "信息可能过期。不要只说明失败原因，不要编造工具结果。"
             ),
         )
         stream_answer = on_text is not None and not self.config.verify_links
-        request = ModelRequest(
-            messages=[*session.messages, nudge],
-            tools=[],
-            temperature=self.config.temperature,
-            max_tokens=max_tokens_override or self.config.max_tokens,
-            stream=stream_answer,
+        current_max_tokens = min(
+            32768,
+            max(self.config.max_tokens * 2, 4096),
         )
-        session.model_calls += 1
-        await tracer.emit(
-            "model.prompt",
-            iteration=session.model_calls,
-            model=self.adapter.model_name,
-            messages=[message.model_dump(mode="json") for message in request.messages],
-            tools=[],
-        )
-        try:
-            if not stream_answer:
-                response = await self.adapter.complete(request)
-            else:
-                response = await self._complete_streaming(request, on_text)
-        except Exception as exc:
-            fallback_answer = self._tool_evidence_answer(session)
-            if fallback_answer is None:
-                raise
-            logger.warning("强制收尾模型调用异常，回退为已获工具证据摘要: {}", exc)
+        if max_tokens_override is not None:
+            current_max_tokens = min(32768, max_tokens_override)
+        retried_length = False
+
+        while True:
+            request = ModelRequest(
+                messages=[*session.messages, nudge],
+                tools=[],
+                temperature=self.config.temperature,
+                max_tokens=current_max_tokens,
+                stream=stream_answer,
+            )
+            session.model_calls += 1
+            await tracer.emit(
+                "model.prompt",
+                iteration=session.model_calls,
+                model=self.adapter.model_name,
+                messages=[message.model_dump(mode="json") for message in request.messages],
+                tools=[],
+            )
+            try:
+                if not stream_answer:
+                    response = await self.adapter.complete(request)
+                else:
+                    response = await self._complete_streaming(request, on_text)
+            except Exception as exc:
+                fallback_answer = self._tool_evidence_answer(session)
+                if fallback_answer is None:
+                    raise
+                logger.warning("强制收尾模型调用异常，回退为已获工具证据摘要: {}", exc)
+                await tracer.emit(
+                    "model.response",
+                    iteration=session.model_calls,
+                    content=fallback_answer,
+                    tool_calls=[],
+                    finish_reason="stop",
+                    usage=TokenUsage().model_dump(mode="json"),
+                    streamed=False,
+                    fallback=True,
+                )
+                if on_text is not None:
+                    on_text(fallback_answer)
+                session.add_message(ChatMessage(role="assistant", content=fallback_answer))
+                return fallback_answer
             await tracer.emit(
                 "model.response",
                 iteration=session.model_calls,
-                content=fallback_answer,
+                content=response.content,
                 tool_calls=[],
-                finish_reason="stop",
-                usage=TokenUsage().model_dump(mode="json"),
-                streamed=False,
-                fallback=True,
+                finish_reason=response.finish_reason,
+                usage=response.usage.model_dump(mode="json"),
+                streamed=stream_answer,
             )
-            if on_text is not None:
-                on_text(fallback_answer)
-            session.add_message(ChatMessage(role="assistant", content=fallback_answer))
-            return fallback_answer
-        await tracer.emit(
-            "model.response",
-            iteration=session.model_calls,
-            content=response.content,
-            tool_calls=[],
-            finish_reason=response.finish_reason,
-            usage=response.usage.model_dump(mode="json"),
-            streamed=stream_answer,
-        )
-        if (
-            not response.content
-            or not response.content.strip()
-            or self._looks_like_tool_markup(response.content)
-        ):
+            if (
+                response.content
+                and response.content.strip()
+                and not self._looks_like_tool_markup(response.content)
+            ):
+                answer = response.content.strip()
+                if self.config.verify_links:
+                    answer = await self._ensure_working_links(
+                        session=session,
+                        answer=answer,
+                        tracer=tracer,
+                    )
+                    if on_text is not None:
+                        on_text(answer)
+                session.add_message(
+                    ChatMessage(role="assistant", content=answer)
+                )
+                return answer
+
+            remaining_seconds = (
+                deadline - time.monotonic() if deadline is not None else 0.0
+            )
+            if (
+                response.finish_reason == "length"
+                and (not response.content or not response.content.strip())
+                and not retried_length
+                and remaining_seconds > 20.0
+            ):
+                previous_max_tokens = current_max_tokens
+                current_max_tokens = min(32768, previous_max_tokens * 2)
+                retried_length = True
+                logger.warning(
+                    "强制收尾因 max_tokens=length 返回空正文，扩大输出上限重试 "
+                    "previous_max_tokens={} retry_max_tokens={} remaining_seconds={:.1f}",
+                    previous_max_tokens,
+                    current_max_tokens,
+                    remaining_seconds,
+                )
+                await tracer.emit(
+                    "agent.forced_answer.retry",
+                    previous_max_tokens=previous_max_tokens,
+                    retry_max_tokens=current_max_tokens,
+                    remaining_seconds=round(remaining_seconds, 2),
+                )
+                continue
+
             fallback_answer = self._tool_evidence_answer(session)
             if fallback_answer is not None:
                 logger.warning("强制收尾模型未返回有效正文，回退为已获工具证据摘要")
@@ -1091,19 +1148,6 @@ class Agent:
                     "tool_calls": len(session.tool_history),
                 },
             )
-        answer = response.content.strip()
-        if self.config.verify_links:
-            answer = await self._ensure_working_links(
-                session=session,
-                answer=answer,
-                tracer=tracer,
-            )
-            if on_text is not None:
-                on_text(answer)
-        session.add_message(
-            ChatMessage(role="assistant", content=answer)
-        )
-        return answer
 
     @staticmethod
     def _tool_evidence_answer(session: AgentSession) -> str | None:

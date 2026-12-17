@@ -388,6 +388,22 @@ class OpenAICompatibleAdapter(ModelAdapter):
         else:
             # 其他情况转为字符串或 None。
             content = str(raw_content) if raw_content is not None else None
+        raw_reasoning = message.get("reasoning_content")
+        reasoning_content = (
+            str(raw_reasoning) if raw_reasoning is not None else None
+        )
+        empty_content_with_reasoning = bool(
+            (content is None or not content.strip())
+            and reasoning_content is not None
+            and reasoning_content.strip()
+        )
+        if empty_content_with_reasoning:
+            logger.info(
+                "模型响应 content 为空但 reasoning_content 非空 provider={} model={} finish_reason={} empty_content_with_reasoning=True",
+                self.provider_name,
+                self.config.model,
+                first.get("finish_reason"),
+            )
         # 解析工具调用。
         raw_tool_calls = message.get("tool_calls") or []
         # 工具列表必须是数组。
@@ -418,6 +434,10 @@ class OpenAICompatibleAdapter(ModelAdapter):
         return ModelResponse(
             # 最终文本。
             content=content,
+            # 推理内容。
+            reasoning_content=reasoning_content,
+            # 空 content 但有推理内容的诊断标记。
+            empty_content_with_reasoning=empty_content_with_reasoning,
             # 工具调用。
             tool_calls=tool_calls,
             # 结束原因。

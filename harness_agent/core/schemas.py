@@ -223,6 +223,10 @@ class ModelResponse(BaseModel):
 
     # 最终文本内容；纯工具调用时可以为 None。
     content: str | None = None
+    # 推理模型返回的思维链内容；普通模型通常为空。
+    reasoning_content: str | None = None
+    # content 为空但存在 reasoning_content 时标记，便于区分“推理中截断”和真正空响应。
+    empty_content_with_reasoning: bool = False
     # 模型请求调用的工具列表。
     tool_calls: list[ToolCall] = Field(default_factory=list)
     # finish_reason 例如 stop、tool_calls、length。

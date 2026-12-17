@@ -192,6 +192,34 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         # 释放连接。
         await adapter.close()
 
+    def test_parse_response_marks_empty_content_with_reasoning(self) -> None:
+        """content 为空但存在 reasoning_content 时应写入明确诊断标记。"""
+
+        adapter = self._adapter()
+        response = adapter._parse_response(
+            {
+                "model": "reasoning-model",
+                "choices": [
+                    {
+                        "message": {
+                            "content": None,
+                            "reasoning_content": "模型仍在推理，尚未输出最终答案。",
+                        },
+                        "finish_reason": "length",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 20,
+                    "total_tokens": 30,
+                },
+            }
+        )
+
+        self.assertIsNone(response.content)
+        self.assertIn("仍在推理", response.reasoning_content or "")
+        self.assertTrue(response.empty_content_with_reasoning)
+
 
 if __name__ == "__main__":
     # 直接运行。

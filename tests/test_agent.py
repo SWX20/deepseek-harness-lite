@@ -4,6 +4,8 @@
 import asyncio
 # tempfile 创建隔离的 tracing 目录。
 import tempfile
+# time 用于模拟强制收尾的剩余时间预算。
+import time
 # unittest 标准库。
 import unittest
 from datetime import datetime, timezone
@@ -1131,6 +1133,41 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.answer, "结合原始搜索结果的最终回答。")
         self.assertIn("websearch 额度已用尽", adapter.requests[1].messages[0].content or "")
         self.assertEqual(adapter.requests[1].messages[-1].content, "原始搜索结果正文")
+
+    async def test_forced_answer_retries_empty_length_with_larger_max_tokens(self) -> None:
+        """强制收尾首次因 length 返回空正文且时间充足时，应自动扩大 max_tokens 重试。"""
+
+        adapter = ScriptedModelAdapter(
+            [
+                ModelResponse(content="", finish_reason="length"),
+                ModelResponse(content="扩大输出上限后得到的最终答案。", finish_reason="stop"),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            sessions = SessionManager()
+            agent = Agent(
+                adapter=adapter,
+                registry=ToolRegistry(),
+                sessions=sessions,
+                trace_factory=lambda sid: TraceRecorder(temp_dir, sid),
+                config=AgentConfig(max_steps=3, timeout_seconds=60, max_tokens=1024),
+            )
+            session = await sessions.create("强制收尾长度重试")
+            answer = await agent._forced_answer(
+                session=session,
+                tracer=TraceRecorder(temp_dir, "forced-retry"),
+                on_text=None,
+                deadline=time.monotonic() + 60.0,
+            )
+
+        self.assertEqual(answer, "扩大输出上限后得到的最终答案。")
+        self.assertEqual(len(adapter.requests), 2)
+        self.assertGreaterEqual(adapter.requests[0].max_tokens, 4096)
+        self.assertEqual(adapter.requests[1].max_tokens, 8192)
+        self.assertIn(
+            "精简思考路径",
+            adapter.requests[0].messages[-1].content or "",
+        )
 
     async def test_forced_answer_recovers_with_tool_evidence_when_model_errors(self) -> None:
         """强制收尾轮模型请求报错但已有成功工具证据时，应兜底返回证据摘要而不让整题失败。"""
