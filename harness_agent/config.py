@@ -141,10 +141,8 @@ class Settings(BaseModel):
 
     # 逗号分隔的搜索后端列表；配置多个后端时并行查询并进行 RRF 融合。
     websearch_backends: str = Field(
-        default=_env("WEBSEARCH_BACKENDS", "baidu")
+        default=_env("WEBSEARCH_BACKENDS", "bing")
     )
-    # 百度千帆 AI 搜索 API Key。
-    baidu_api_key: str = Field(default=_env("BAIDU_SEARCH_API_KEY", ""))
     # Tavily Key 仅在 WEBSEARCH_BACKENDS 包含 tavily 时使用。
     tavily_api_key: str = Field(default=_env("TAVILY_API_KEY", ""))
     # Firecrawl Key 仅在 WEBSEARCH_BACKENDS 包含 firecrawl 时使用。
@@ -403,7 +401,7 @@ class Settings(BaseModel):
         """校验并规范化搜索后端列表。"""
 
         backends = [item.strip().lower() for item in value.split(",") if item.strip()]
-        allowed = {"baidu", "duckduckgo", "tavily", "bing", "firecrawl"}
+        allowed = {"duckduckgo", "tavily", "bing", "firecrawl"}
         invalid = sorted(set(backends) - allowed)
         if invalid:
             raise ValueError(
@@ -414,11 +412,6 @@ class Settings(BaseModel):
         if len(set(backends)) != len(backends):
             raise ValueError("WEBSEARCH_BACKENDS 中不能重复配置后端")
         return ",".join(backends)
-
-    @field_validator("baidu_api_key")
-    @classmethod
-    def normalize_baidu_api_key(cls, value: str) -> str:
-        return value.strip()
 
     @field_validator("tavily_api_key")
     @classmethod
@@ -447,12 +440,6 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def require_search_keys_when_enabled(self) -> "Settings":
-        if "baidu" in self.websearch_backend_names and (
-            not self.baidu_api_key or self.baidu_api_key.startswith("replace-with")
-        ):
-            raise ValueError(
-                "WEBSEARCH_BACKENDS 启用 baidu 时必须配置有效的 BAIDU_SEARCH_API_KEY"
-            )
         if "tavily" in self.websearch_backend_names and (
             not self.tavily_api_key
             or self.tavily_api_key.startswith("replace-with")

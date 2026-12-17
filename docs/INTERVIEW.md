@@ -70,7 +70,7 @@ JSON Schema，也只有这些工具可以被 Agent 执行。新增工具需要�
 
 ### Q4：websearch、web_fetch 和 crawl_webpage 有什么区别？
 
-`websearch` 可并发调用百度千帆 AI、Bing 和 Tavily，也可为宽泛问题并发执行最多 3 组互补查询；
+`websearch` 可并发调用 Bing、Firecrawl 和 Tavily，也可为宽泛问题并发执行最多 3 组互补查询；
 将来源排名用 RRF 融合、按 URL 去重，并在结果中标注来源。单一请求失败时保留可用结果，
 全部搜索后端失败时报告明确错误。
 Agent 每轮会把运行环境的当前日期时间加入系统上下文，搜索工具支持近一天、一周、
@@ -78,7 +78,7 @@ Agent 每轮会把运行环境的当前日期时间加入系统上下文，搜�
 `web_fetch` 只读取指定页面，复用 crawler 的逐跳重定向、大小限制和 SSRF 防护，但不写入数据库；
 `crawl_webpage` 是持久化导向的抓取工具。模型可在同一响应中请求搜索与抓取已知 URL，Agent 会并发执行；
 搜索返回 URL 之后，Agent 指引模型在下一轮用 `web_fetch` 读取最相关的一条结果，避免猜测地址或过量抓取。
-配置多个后端时使用 `WEBSEARCH_BACKENDS=baidu,bing,tavily`，并通过环境变量
+配置多个后端时使用 `WEBSEARCH_BACKENDS=bing,firecrawl,tavily`，并通过环境变量
 `TAVILY_API_KEY` 提供 Tavily 凭据。
 
 ### Q5：工具 JSON Schema 是怎么来的？

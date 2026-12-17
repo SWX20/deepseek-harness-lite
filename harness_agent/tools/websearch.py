@@ -1,7 +1,6 @@
 """兼容旧导入路径的薄 re-export 层。"""
 
 from .search import (
-    BAIDU_SEARCH_URL,
     BING_SEARCH_URL,
     DUCKDUCKGO_HTML_URL,
     FIRECRAWL_SCRAPE_URL,
@@ -12,7 +11,6 @@ from .search import (
     TAVILY_EXTRACT_URL,
     TAVILY_SEARCH_URL,
     ChainedExtractor,
-    BaiduSearch,
     MultiBackendSearch,
     SearchBackend,
     WebSearchResponse,
@@ -28,7 +26,6 @@ from .search import (
 )
 
 __all__ = [
-    "BAIDU_SEARCH_URL",
     "BING_SEARCH_URL",
     "DUCKDUCKGO_HTML_URL",
     "FIRECRAWL_SCRAPE_URL",
@@ -42,7 +39,6 @@ __all__ = [
     "SearchBackend",
     "WebSearchResponse",
     "WebSearchResult",
-    "BaiduSearch",
     "BingSearch",
     "DuckDuckGoSearch",
     "FirecrawlSearch",

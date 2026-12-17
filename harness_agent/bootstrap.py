@@ -37,7 +37,6 @@ from harness_agent.storage.factory import create_page_store
 from harness_agent.tools.crawler import CrawlService, CrawlerConfig
 from harness_agent.tools.inspect_image import ImageInspectService
 from harness_agent.tools.websearch import (
-    BaiduSearch,
     BingSearch,
     ChainedExtractor,
     DuckDuckGoSearch,
@@ -264,16 +263,7 @@ def build_runtime(
     firecrawl_extractor_added = False
     tavily_extractor_added = False
     for backend_name in settings.websearch_backend_names:
-        if backend_name == "baidu":
-            search_backends.append(
-                BaiduSearch(
-                    api_key=settings.baidu_api_key,
-                    timeout_seconds=settings.websearch_timeout_seconds,
-                    max_retries=settings.websearch_max_retries,
-                    retry_base_delay_seconds=settings.websearch_retry_base_delay_seconds,
-                )
-            )
-        elif backend_name == "bing":
+        if backend_name == "bing":
             search_backends.append(
                 BingSearch(
                     timeout_seconds=settings.websearch_timeout_seconds,
