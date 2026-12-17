@@ -18,10 +18,12 @@ from harness_agent.core.tracing import TraceRecorder
 from harness_agent.tools.websearch_tool import WebSearchArgs, _clean_search_snippet, websearch
 from harness_agent.tools.websearch import (
     DuckDuckGoSearch,
+    FirecrawlSearch,
     MultiBackendSearch,
     TavilyExtractor,
     TavilySearch,
     WebSearchResult,
+    parse_bing_html,
     parse_duckduckgo_html,
 )
 from tests.helpers import ScriptedModelAdapter
@@ -39,6 +41,19 @@ SEARCH_HTML = """
 </div>
 """
 
+BING_HTML = """
+<ol id="b_results">
+  <li class="b_algo">
+    <h2><a href="https://cn.bing.com/ck/a?u=a1aHR0cHM6Ly9leGFtcGxlLmNvbS9iaW5n">Bing Example</a></h2>
+    <p>A Bing snippet.</p>
+  </li>
+  <li class="b_algo">
+    <h2><a href="https://example.org/second">Second Result</a></h2>
+    <p>Second snippet.</p>
+  </li>
+</ol>
+"""
+
 
 class WebSearchTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
@@ -53,6 +68,7 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         app.router.add_post("/html/missing/", self.missing_handler)
         app.router.add_post("/api/search", self.tavily_handler)
         app.router.add_post("/api/extract", self.tavily_extract_handler)
+        app.router.add_post("/api/firecrawl", self.firecrawl_handler)
         self.extract_calls = 0
         self.runner = web.AppRunner(app)
         await self.runner.setup()
@@ -63,6 +79,17 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         await self.runner.cleanup()
+
+    def test_parse_bing_html_restores_redirect_and_snippet(self) -> None:
+        """Bing 结果应还原 ck/a 跳转链接并保留摘要。"""
+
+        results = parse_bing_html(BING_HTML)
+
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0].url, "https://example.com/bing")
+        self.assertEqual(results[0].title, "Bing Example")
+        self.assertEqual(results[0].snippet, "A Bing snippet.")
+        self.assertEqual(results[0].sources, ["bing"])
 
     async def search_handler(self, request: web.Request) -> web.Response:
         form = await request.post()
@@ -87,6 +114,24 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
                         "content": "Must be filtered.",
                     },
                 ]
+            }
+        )
+
+    async def firecrawl_handler(self, request: web.Request) -> web.Response:
+        payload = await request.json()
+        self.received_tavily_payload = payload
+        return web.json_response(
+            {
+                "success": True,
+                "data": {
+                    "web": [
+                        {
+                            "url": "https://example.com/firecrawl",
+                            "title": "Firecrawl Article",
+                            "description": "A Firecrawl result.",
+                        }
+                    ]
+                },
             }
         )
 
@@ -158,6 +203,20 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0].sources, ["tavily"])
         self.assertTrue(results[0].url.startswith("https://example.com/"))
+
+    async def test_firecrawl_parses_web_results(self) -> None:
+        service = FirecrawlSearch(
+            api_key="test-key",
+            endpoint=self.endpoint.replace("/html/", "/api/firecrawl"),
+            timeout_seconds=2,
+        )
+
+        results = await service.search("firecrawl query", limit=3)
+
+        self.assertEqual(self.received_tavily_payload["query"], "firecrawl query")
+        self.assertEqual(results[0].url, "https://example.com/firecrawl")
+        self.assertEqual(results[0].title, "Firecrawl Article")
+        self.assertEqual(results[0].snippet, "A Firecrawl result.")
 
     async def test_duckduckgo_retries_503_and_then_succeeds(self) -> None:
         """搜索后端遇到 503 时按 Retry-After 重试。"""

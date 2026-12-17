@@ -129,7 +129,7 @@ class ToolPresetTests(unittest.IsolatedAsyncioTestCase):
                 runtime = build_runtime(
                     Settings(
                         llm_provider="mock",
-                        websearch_backends="duckduckgo,tavily",
+                        websearch_backends="duckduckgo,bing,tavily",
                         tavily_api_key="test-key",
                         log_dir=Path(temp_dir),
                     ),
@@ -138,7 +138,7 @@ class ToolPresetTests(unittest.IsolatedAsyncioTestCase):
             try:
                 self.assertEqual(
                     [backend.name for backend in runtime.agent.services["websearch"].backends],
-                    ["duckduckgo", "tavily"],
+                    ["duckduckgo", "bing", "tavily"],
                 )
             finally:
                 await runtime.close()

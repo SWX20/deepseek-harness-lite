@@ -42,6 +42,7 @@ from harness_agent.core.schemas import (
     ToolCall,
 )
 # 通用退避计算。
+from harness_agent.utils.http import create_tcp_connector
 from harness_agent.utils.retry import RetryPolicy
 
 _IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
@@ -176,7 +177,7 @@ class OpenAICompatibleAdapter(ModelAdapter):
                 # 返回已有对象。
                 return self._session
             # 构造连接池。
-            connector = aiohttp.TCPConnector(limit=20, ttl_dns_cache=60)
+            connector = create_tcp_connector(limit=20, ttl_dns_cache=60)
             # 总超时覆盖连接、发送和读取。
             timeout = aiohttp.ClientTimeout(total=self.config.timeout_seconds)
             # 创建 Session。

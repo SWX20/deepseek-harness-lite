@@ -38,7 +38,9 @@ from harness_agent.storage.factory import create_page_store
 # 爬虫服务与配置。
 from harness_agent.tools.crawler import CrawlService, CrawlerConfig
 from harness_agent.tools.websearch import (
+    BingSearch,
     DuckDuckGoSearch,
+    FirecrawlSearch,
     MultiBackendSearch,
     SearchBackend,
     TavilyExtractor,
@@ -242,9 +244,26 @@ def build_runtime(
     search_backends: list[SearchBackend] = []
     url_extractor: TavilyExtractor | None = None
     for backend_name in settings.websearch_backend_names:
-        if backend_name == "duckduckgo":
+        if backend_name == "bing":
+            search_backends.append(
+                BingSearch(
+                    timeout_seconds=settings.websearch_timeout_seconds,
+                    max_retries=settings.websearch_max_retries,
+                    retry_base_delay_seconds=settings.websearch_retry_base_delay_seconds,
+                )
+            )
+        elif backend_name == "duckduckgo":
             search_backends.append(
                 DuckDuckGoSearch(
+                    timeout_seconds=settings.websearch_timeout_seconds,
+                    max_retries=settings.websearch_max_retries,
+                    retry_base_delay_seconds=settings.websearch_retry_base_delay_seconds,
+                )
+            )
+        elif backend_name == "firecrawl":
+            search_backends.append(
+                FirecrawlSearch(
+                    api_key=settings.firecrawl_api_key,
                     timeout_seconds=settings.websearch_timeout_seconds,
                     max_retries=settings.websearch_max_retries,
                     retry_base_delay_seconds=settings.websearch_retry_base_delay_seconds,

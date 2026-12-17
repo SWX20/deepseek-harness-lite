@@ -44,6 +44,7 @@ from harness_agent.core.exceptions import (
     CrawlUnsupportedContentError,
 )
 # 复用重试策略。
+from harness_agent.utils.http import create_tcp_connector
 from harness_agent.utils.retry import RetryPolicy
 # HTML 转 Markdown。
 from harness_agent.utils.html_extract import (
@@ -293,7 +294,7 @@ class CrawlService:
                 # 返回现有 Session。
                 return self._session
             # 配置连接池大小和 DNS 缓存。
-            connector = aiohttp.TCPConnector(
+            connector = create_tcp_connector(
                 limit=self.config.max_concurrency,
                 limit_per_host=max(1, min(4, self.config.max_concurrency)),
                 ttl_dns_cache=60,

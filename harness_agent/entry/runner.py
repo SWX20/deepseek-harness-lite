@@ -8,7 +8,6 @@ import mimetypes
 import os
 import re
 import shutil
-import ssl
 import sys
 import time
 import uuid
@@ -17,6 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import aiohttp
+from harness_agent.utils.http import create_ssl_context
 
 from harness_agent.bootstrap import Runtime, build_runtime_async
 from harness_agent.config import load_settings
@@ -271,16 +271,6 @@ def _redact(text: str, credential: str) -> str:
     return text.replace(credential, "***REDACTED***") if credential else text
 
 
-def _ssl_context_for_attachments() -> ssl.SSLContext:
-    """优先使用平台注入的临时 CA，避免附件 HTTPS 校验失败。"""
-
-    for env_name in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
-        candidate = os.environ.get(env_name, "").strip()
-        if candidate and Path(candidate).is_file():
-            return ssl.create_default_context(cafile=candidate)
-    return ssl.create_default_context()
-
-
 async def _inline_attachments(
     prompt: str,
     attachment_urls: dict[str, str],
@@ -293,7 +283,7 @@ async def _inline_attachments(
     timeout = aiohttp.ClientTimeout(total=20)
     data_urls: dict[str, str] = {}
     async with aiohttp.ClientSession(
-        connector=aiohttp.TCPConnector(ssl=_ssl_context_for_attachments()),
+        connector=aiohttp.TCPConnector(ssl=create_ssl_context()),
         trust_env=True,
     ) as session:
         for url, label in attachment_urls.items():
@@ -363,8 +353,11 @@ async def _run(args: argparse.Namespace) -> int:
             "llm_timeout_seconds": max(base_settings.llm_timeout_seconds, 100.0),
             "llm_max_retries": min(base_settings.llm_max_retries, 1),
             "crawler_max_chars": max(base_settings.crawler_max_chars, 12000),
-            "websearch_prefetch_results": min(base_settings.websearch_prefetch_results, 1),
+            # Runner 由 Agent 按需抓取目标页，关闭自动预读以避免搜索后的隐式抓取耗尽平台时限。
+            "websearch_prefetch_results": 0,
             "websearch_prefetch_max_chars": min(base_settings.websearch_prefetch_max_chars, 2000),
+            "websearch_timeout_seconds": min(base_settings.websearch_timeout_seconds, 12.0),
+            "websearch_max_retries": min(base_settings.websearch_max_retries, 1),
             "agent_max_context_chars": min(base_settings.agent_max_context_chars, 32000),
             "agent_max_search_calls": max(base_settings.agent_max_search_calls, 5),
             "agent_max_fetch_calls": min(base_settings.agent_max_fetch_calls, 2),

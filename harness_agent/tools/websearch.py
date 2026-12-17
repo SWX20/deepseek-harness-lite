@@ -1,6 +1,7 @@
 """搜索后端和多源结果融合。"""
 
 import asyncio
+import base64
 import json
 import re
 import time
@@ -16,9 +17,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from harness_agent.core.exceptions import WebSearchError
 from harness_agent.utils.html_extract import extract_focused_markdown
+from harness_agent.utils.http import create_tcp_connector
 from harness_agent.utils.retry import RetryPolicy
 
 DUCKDUCKGO_HTML_URL = "https://html.duckduckgo.com/html/"
+BING_SEARCH_URL = "https://cn.bing.com/search"
+FIRECRAWL_SEARCH_URL = "https://api.firecrawl.dev/v2/search"
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 TAVILY_EXTRACT_URL = "https://api.tavily.com/extract"
 MAX_SEARCH_RESPONSE_BYTES = 1_000_000
@@ -94,6 +98,79 @@ def _parse_retry_after(value: str | None) -> float | None:
     if not text.isdigit():
         return None
     return float(text)
+
+
+async def _get_with_retries(
+    *,
+    session: aiohttp.ClientSession,
+    endpoint: str,
+    backend_name: str,
+    headers: dict[str, str],
+    params: dict[str, str],
+    max_response_bytes: int,
+    retry_policy: RetryPolicy,
+) -> tuple[bytes, str | None]:
+    """发送 GET 搜索请求，对网络错误、429 和 5xx 做退避重试。"""
+
+    total_attempts = retry_policy.max_retries + 1
+    for attempt in range(1, total_attempts + 1):
+        try:
+            async with session.get(
+                endpoint,
+                params=params,
+                headers=headers,
+            ) as response:
+                if 200 <= response.status < 300:
+                    body = await response.read()
+                    if len(body) > max_response_bytes:
+                        raise WebSearchError(
+                            f"{backend_name} 响应超过大小限制",
+                            details={"max_bytes": max_response_bytes},
+                        )
+                    return body, response.charset
+
+                retryable = response.status == 429 or 500 <= response.status <= 599
+                if not retryable or attempt >= total_attempts:
+                    raise WebSearchError(
+                        f"{backend_name} 返回 HTTP {response.status}",
+                        details={
+                            "status_code": response.status,
+                            "attempts": attempt,
+                            "retryable": retryable,
+                        },
+                    )
+                delay = retry_policy.delay_for_attempt(attempt)
+                logger.warning(
+                    "{} 搜索重试 status={} attempt={}/{} delay={:.2f}s",
+                    backend_name,
+                    response.status,
+                    attempt,
+                    total_attempts,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+        except WebSearchError:
+            raise
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+            if attempt >= total_attempts:
+                raise WebSearchError(
+                    f"{backend_name} 请求失败: {exc.__class__.__name__}",
+                    details={
+                        "exception_type": exc.__class__.__name__,
+                        "attempts": attempt,
+                    },
+                ) from exc
+            delay = retry_policy.delay_for_attempt(attempt)
+            logger.warning(
+                "{} 搜索网络重试 exception={} attempt={}/{} delay={:.2f}s",
+                backend_name,
+                exc.__class__.__name__,
+                attempt,
+                total_attempts,
+                delay,
+            )
+            await asyncio.sleep(delay)
+    raise WebSearchError(f"{backend_name} 请求重试后仍失败")
 
 
 async def _post_with_retries(
@@ -323,7 +400,11 @@ class DuckDuckGoSearch:
         form_data = {"q": normalized_query}
         if time_range is not None:
             form_data["df"] = date_filter[time_range]
-        async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
+        async with aiohttp.ClientSession(
+            connector=create_tcp_connector(),
+            timeout=timeout,
+            trust_env=True,
+        ) as session:
             body, charset = await _post_with_retries(
                 session=session,
                 endpoint=self.endpoint,
@@ -342,6 +423,175 @@ class DuckDuckGoSearch:
         html = body.decode(charset or "utf-8", errors="replace")
 
         return parse_duckduckgo_html(html, limit=limit)
+
+
+def _resolve_bing_url(href: str) -> str | None:
+    """解析 Bing 结果链接，并还原 ck/a 重定向地址。"""
+
+    if not href:
+        return None
+    try:
+        url = urljoin(BING_SEARCH_URL, href)
+        parsed = urlsplit(url)
+        if (
+            (parsed.hostname or "").lower().endswith("bing.com")
+            and parsed.path.startswith("/ck/a")
+        ):
+            target = parse_qs(parsed.query).get("u", [""])[0]
+            if target.startswith("a1"):
+                target = target[2:]
+            if target:
+                padded = target + "=" * (-len(target) % 4)
+                decoded = base64.urlsafe_b64decode(padded).decode("utf-8")
+                decoded_url = urlsplit(decoded)
+                if decoded_url.scheme in {"http", "https"} and decoded_url.hostname:
+                    url = decoded
+                    parsed = decoded_url
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            return None
+        if parsed.username is not None or parsed.password is not None:
+            return None
+        return url
+    except (ValueError, UnicodeDecodeError, base64.binascii.Error):
+        return None
+
+
+class _BingParser(HTMLParser):
+    """从 Bing 搜索结果页提取标题、链接和摘要。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.results: list[WebSearchResult] = []
+        self._current: dict[str, str] | None = None
+        self._capture_title = False
+        self._capture_snippet = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        classes = set((attributes.get("class") or "").split())
+        if tag == "li" and "b_algo" in classes:
+            self._save_result()
+            self._current = {"url": "", "title": "", "snippet": ""}
+            return
+        if self._current is None:
+            return
+        if tag == "a" and not self._current["url"]:
+            self._current["url"] = attributes.get("href") or ""
+            self._capture_title = True
+        elif tag == "p" and self._current["title"]:
+            self._capture_snippet = True
+
+    def handle_data(self, data: str) -> None:
+        if self._current is None:
+            return
+        if self._capture_title:
+            self._current["title"] += data
+        elif self._capture_snippet:
+            self._current["snippet"] += data
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a":
+            self._capture_title = False
+        elif tag == "p":
+            self._capture_snippet = False
+
+    def close(self) -> None:
+        super().close()
+        self._save_result()
+
+    def _save_result(self) -> None:
+        if self._current is None:
+            return
+        title = " ".join(self._current["title"].split())
+        title = re.sub(
+            r"^(?:[a-z0-9-]+\.)+[a-z]{2,}(?:https?://\S+)?\s*",
+            "",
+            title,
+            flags=re.IGNORECASE,
+        ).strip()
+        snippet = " ".join(self._current["snippet"].split())
+        url = _resolve_bing_url(self._current["url"])
+        if title and url and not any(item.url == url for item in self.results):
+            self.results.append(
+                WebSearchResult(
+                    title=title,
+                    url=url,
+                    snippet=snippet,
+                    sources=["bing"],
+                )
+            )
+        self._current = None
+        self._capture_title = False
+        self._capture_snippet = False
+
+
+def parse_bing_html(html: str, *, limit: int = 5) -> list[WebSearchResult]:
+    """解析 Bing 搜索结果页。"""
+
+    parser = _BingParser()
+    parser.feed(html)
+    parser.close()
+    return parser.results[:limit]
+
+
+class BingSearch:
+    """无需额外 API Key 的 Bing HTML 搜索客户端。"""
+
+    name = "bing"
+
+    def __init__(
+        self,
+        *,
+        endpoint: str = BING_SEARCH_URL,
+        timeout_seconds: float = 15.0,
+        max_response_bytes: int = 2_000_000,
+        max_retries: int = 2,
+        retry_base_delay_seconds: float = 0.5,
+    ) -> None:
+        self.endpoint = endpoint
+        self.timeout_seconds = timeout_seconds
+        self.max_response_bytes = max_response_bytes
+        self._retry_policy = RetryPolicy(
+            max_retries=max_retries,
+            base_delay_seconds=retry_base_delay_seconds,
+            max_delay_seconds=8.0,
+            jitter_ratio=0.2,
+        )
+
+    async def search(
+        self,
+        query: str,
+        *,
+        limit: int = 5,
+        time_range: SearchTimeRange | None = None,
+    ) -> list[WebSearchResult]:
+        normalized_query = _validate_search_request(query, limit, time_range)
+        timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
+        async with aiohttp.ClientSession(
+            connector=create_tcp_connector(),
+            timeout=timeout,
+            trust_env=True,
+        ) as session:
+            body, charset = await _get_with_retries(
+                session=session,
+                endpoint=self.endpoint,
+                backend_name="Bing",
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+                    ),
+                    "Accept": "text/html,application/xhtml+xml",
+                    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.7",
+                },
+                params={"q": normalized_query},
+                max_response_bytes=self.max_response_bytes,
+                retry_policy=self._retry_policy,
+            )
+        return parse_bing_html(
+            body.decode(charset or "utf-8", errors="replace"),
+            limit=limit,
+        )
 
 
 _IMAGE_ONLY_LINE_RE = re.compile(
@@ -391,6 +641,106 @@ def _looks_like_invalid_extracted_page(title: str, markdown: str) -> bool:
     return len(markdown) < 1500 and any(
         keyword in head_lower for keyword in _INVALID_PAGE_KEYWORDS
     )
+
+
+class FirecrawlSearch:
+    """Firecrawl Search API 搜索客户端。"""
+
+    name = "firecrawl"
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        endpoint: str = FIRECRAWL_SEARCH_URL,
+        timeout_seconds: float = 20.0,
+        max_response_bytes: int = MAX_SEARCH_RESPONSE_BYTES,
+        max_retries: int = 1,
+        retry_base_delay_seconds: float = 0.5,
+    ) -> None:
+        if not api_key.strip():
+            raise ValueError("Firecrawl API Key 不能为空")
+        self.api_key = api_key.strip()
+        self.endpoint = endpoint
+        self.timeout_seconds = timeout_seconds
+        self.max_response_bytes = max_response_bytes
+        self._retry_policy = RetryPolicy(
+            max_retries=max_retries,
+            base_delay_seconds=retry_base_delay_seconds,
+            max_delay_seconds=8.0,
+            jitter_ratio=0.2,
+        )
+
+    async def search(
+        self,
+        query: str,
+        *,
+        limit: int = 5,
+        time_range: SearchTimeRange | None = None,
+    ) -> list[WebSearchResult]:
+        normalized_query = _validate_search_request(query, limit, time_range)
+        timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
+        request_payload: dict[str, object] = {
+            "query": normalized_query,
+            "limit": limit,
+            "sources": ["web"],
+        }
+        if time_range is not None:
+            request_payload["time_range"] = time_range
+        async with aiohttp.ClientSession(
+            connector=create_tcp_connector(),
+            timeout=timeout,
+            trust_env=True,
+        ) as session:
+            body, _ = await _post_with_retries(
+                session=session,
+                endpoint=self.endpoint,
+                backend_name="Firecrawl",
+                headers={
+                    "Accept": "application/json",
+                    "Authorization": f"Bearer {self.api_key}",
+                },
+                json_payload=request_payload,
+                max_response_bytes=self.max_response_bytes,
+                retry_policy=self._retry_policy,
+            )
+        try:
+            payload = json.loads(body)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise WebSearchError("Firecrawl 返回了无效 JSON") from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
+            raise WebSearchError("Firecrawl 响应缺少 data")
+        web_results = payload["data"].get("web")
+        if not isinstance(web_results, list):
+            raise WebSearchError("Firecrawl 响应缺少 web 结果")
+
+        results: list[WebSearchResult] = []
+        seen_urls: set[str] = set()
+        for item in web_results:
+            if not isinstance(item, dict):
+                continue
+            title = item.get("title")
+            url = _resolve_result_url(
+                str(item.get("url") or ""),
+                allow_relative=False,
+            )
+            if not isinstance(title, str) or not title.strip() or url is None:
+                continue
+            key = _canonical_url(url)
+            if key in seen_urls:
+                continue
+            seen_urls.add(key)
+            results.append(
+                WebSearchResult(
+                    title=" ".join(title.split()),
+                    url=url,
+                    snippet=str(item.get("description") or "").strip(),
+                    sources=[self.name],
+                )
+            )
+            if len(results) >= limit:
+                break
+        return results
 
 
 class TavilySearch:
@@ -446,7 +796,11 @@ class TavilySearch:
             request_payload["chunks_per_source"] = self.chunks_per_source
         if time_range is not None:
             request_payload["time_range"] = time_range
-        async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
+        async with aiohttp.ClientSession(
+            connector=create_tcp_connector(),
+            timeout=timeout,
+            trust_env=True,
+        ) as session:
             body, _ = await _post_with_retries(
                 session=session,
                 endpoint=self.endpoint,
@@ -597,7 +951,11 @@ class TavilyExtractor:
             "format": "markdown",
         }
         try:
-            async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
+            async with aiohttp.ClientSession(
+                connector=create_tcp_connector(),
+                timeout=timeout,
+                trust_env=True,
+            ) as session:
                 body, _ = await _post_with_retries(
                     session=session,
                     endpoint=self.endpoint,

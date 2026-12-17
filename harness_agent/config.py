@@ -145,6 +145,8 @@ class Settings(BaseModel):
     )
     # Tavily Key 仅在 WEBSEARCH_BACKENDS 包含 tavily 时使用。
     tavily_api_key: str = Field(default=_env("TAVILY_API_KEY", ""))
+    # Firecrawl Key 仅在 WEBSEARCH_BACKENDS 包含 firecrawl 时使用。
+    firecrawl_api_key: str = Field(default=_env("FIRECRAWL_API_KEY", ""))
     # Tavily 搜索深度：advanced 提供相关性重排后的精准切片，basic 速度更快。
     tavily_search_depth: Literal["basic", "advanced"] = Field(
         default=_env("TAVILY_SEARCH_DEPTH", "advanced")  # type: ignore[arg-type]
@@ -399,7 +401,7 @@ class Settings(BaseModel):
         """校验并规范化搜索后端列表。"""
 
         backends = [item.strip().lower() for item in value.split(",") if item.strip()]
-        allowed = {"duckduckgo", "tavily"}
+        allowed = {"duckduckgo", "tavily", "bing", "firecrawl"}
         invalid = sorted(set(backends) - allowed)
         if invalid:
             raise ValueError(
@@ -414,6 +416,11 @@ class Settings(BaseModel):
     @field_validator("tavily_api_key")
     @classmethod
     def normalize_tavily_api_key(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("firecrawl_api_key")
+    @classmethod
+    def normalize_firecrawl_api_key(cls, value: str) -> str:
         return value.strip()
 
     @field_validator("tavily_search_depth", mode="before")
@@ -432,13 +439,20 @@ class Settings(BaseModel):
         return value.strip()
 
     @model_validator(mode="after")
-    def require_tavily_key_when_enabled(self) -> "Settings":
+    def require_search_keys_when_enabled(self) -> "Settings":
         if "tavily" in self.websearch_backend_names and (
             not self.tavily_api_key
             or self.tavily_api_key.startswith("replace-with")
         ):
             raise ValueError(
                 "WEBSEARCH_BACKENDS 启用 tavily 时必须配置有效的 TAVILY_API_KEY"
+            )
+        if "firecrawl" in self.websearch_backend_names and (
+            not self.firecrawl_api_key
+            or self.firecrawl_api_key.startswith("replace-with")
+        ):
+            raise ValueError(
+                "WEBSEARCH_BACKENDS 启用 firecrawl 时必须配置有效的 FIRECRAWL_API_KEY"
             )
         return self
 

@@ -12,6 +12,8 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
+from harness_agent.utils.http import create_tcp_connector
+
 
 @dataclass(slots=True)
 class LinkCheckResult:
@@ -57,7 +59,7 @@ class LinkChecker:
         async with self._session_lock:
             if self._session and not self._session.closed:
                 return self._session
-            connector = aiohttp.TCPConnector(limit=8, ttl_dns_cache=60)
+            connector = create_tcp_connector(limit=8, ttl_dns_cache=60)
             self._session = aiohttp.ClientSession(
                 connector=connector,
                 timeout=aiohttp.ClientTimeout(total=self.timeout_seconds),

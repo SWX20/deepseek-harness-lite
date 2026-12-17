@@ -551,6 +551,19 @@ class Agent:
                         name=record.tool_name,
                     )
                 )
+            # 单一字段题拿到原文后继续搜索通常只会拖慢并引入噪声；
+            # 按题目输出契约立即进入无工具收尾。
+            if self._should_force_after_tool_results(user_message, session):
+                await tracer.emit(
+                    "agent.answer_contract.force",
+                    tool_calls=len(session.tool_history),
+                )
+                return await self._forced_answer(
+                    session=session,
+                    tracer=tracer,
+                    on_text=on_text,
+                    reason="任务要求简短字段，已取得网页原文，请直接按题目格式作答",
+                )
             if limited:
                 await tracer.emit(
                     "agent.tool_budget.exhausted",
@@ -621,6 +634,23 @@ class Agent:
                 content,
                 flags=re.IGNORECASE,
             )
+        )
+
+    @staticmethod
+    def _should_force_after_tool_results(
+        user_message: str,
+        session: AgentSession,
+    ) -> bool:
+        """判断是否已满足简短字段题的直接收尾条件。"""
+
+        markers = ("只返回", "仅返回", "只输出", "仅输出", "only return", "return only")
+        if not any(marker in user_message.lower() for marker in markers):
+            return False
+        return any(
+            record.success
+            and record.tool_name in {"web_fetch", "crawl_webpage"}
+            and bool(record.content.strip())
+            for record in session.tool_history
         )
 
     @staticmethod
@@ -994,19 +1024,10 @@ class Agent:
             else:
                 response = await self._complete_streaming(request, on_text)
         except Exception as exc:
-            successful_tools = [
-                record.content.strip()
-                for record in session.tool_history
-                if record.success and record.content.strip()
-            ]
-            if not successful_tools:
+            fallback_answer = self._tool_evidence_answer(session)
+            if fallback_answer is None:
                 raise
             logger.warning("强制收尾模型调用异常，回退为已获工具证据摘要: {}", exc)
-            fallback_snippets = "\n\n".join(item[:1200] for item in successful_tools[-2:])
-            fallback_answer = (
-                "根据已检索到的公开资料整理关键信息如下（模型最终归纳请求异常，直接附上已核实检索摘要）：\n\n"
-                f"{fallback_snippets}"
-            )
             await tracer.emit(
                 "model.response",
                 iteration=session.model_calls,
@@ -1035,6 +1056,25 @@ class Agent:
             or not response.content.strip()
             or self._looks_like_tool_markup(response.content)
         ):
+            fallback_answer = self._tool_evidence_answer(session)
+            if fallback_answer is not None:
+                logger.warning("强制收尾模型未返回有效正文，回退为已获工具证据摘要")
+                await tracer.emit(
+                    "model.response",
+                    iteration=session.model_calls,
+                    content=fallback_answer,
+                    tool_calls=[],
+                    finish_reason="stop",
+                    usage=TokenUsage().model_dump(mode="json"),
+                    streamed=False,
+                    fallback=True,
+                )
+                if on_text is not None:
+                    on_text(fallback_answer)
+                session.add_message(
+                    ChatMessage(role="assistant", content=fallback_answer)
+                )
+                return fallback_answer
             raise AgentMaxStepsError(
                 "工具调用达到上限，模型仍未能给出有效答案",
                 details={
@@ -1055,6 +1095,24 @@ class Agent:
             ChatMessage(role="assistant", content=answer)
         )
         return answer
+
+    @staticmethod
+    def _tool_evidence_answer(session: AgentSession) -> str | None:
+        """模型无法收尾时，用最近的成功工具证据构造可提交答案。"""
+
+        successful_tools = [
+            record.content.strip()
+            for record in session.tool_history
+            if record.success and record.content.strip()
+        ]
+        if not successful_tools:
+            return None
+        snippets = "\n\n".join(item[:2400] for item in successful_tools[-2:])
+        return (
+            "模型最终归纳未返回有效正文，以下直接附上本次已经成功获取的"
+            "工具证据，避免丢失已核实信息：\n\n"
+            f"{snippets}"
+        )
 
     @staticmethod
     def _budget_record(call: ToolCall, reason: str) -> ToolExecutionRecord:

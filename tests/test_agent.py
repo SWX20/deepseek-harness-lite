@@ -244,8 +244,8 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
             # 收尾提示要求即使工具失败也要基于知识回答。
             self.assertIn("已有的知识", adapter.requests[2].messages[-1].content)
 
-    async def test_agent_fails_when_forced_answer_is_empty(self) -> None:
-        """禁用工具后模型仍不给答案时，返回最大步数错误。"""
+    async def test_agent_falls_back_when_forced_answer_is_empty(self) -> None:
+        """强制收尾仍为空时，应返回已成功获取的工具证据而不是整题失败。"""
 
         registry = ToolRegistry()
 
@@ -273,8 +273,9 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
             )
             result = await agent.run("持续调用工具")
 
-        self.assertFalse(result.success)
-        self.assertEqual(result.error["error_code"], "AGENT_MAX_STEPS")
+        self.assertTrue(result.success)
+        self.assertIn("工具证据", result.answer)
+        self.assertIn("ok", result.answer)
 
     async def test_agent_retries_when_tool_markup_is_returned_as_text(self) -> None:
         """模型把工具调用 XML 当正文时应禁用工具再收尾，而不是提交伪答案。"""
@@ -320,6 +321,44 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.success)
         self.assertEqual(result.answer, "最终答案是 3。")
         self.assertEqual(adapter.requests[2].tools, [])
+
+    async def test_single_field_contract_forces_answer_after_fetch(self) -> None:
+        """只返回字段的题目拿到网页原文后应停止继续调工具。"""
+
+        registry = ToolRegistry()
+
+        @registry.tool(name="web_fetch")
+        async def web_fetch(args: AddArgs, context: ToolContext) -> ToolResult:
+            return ToolResult(content="正文第 6 项：1969-10-15")
+
+        adapter = ScriptedModelAdapter(
+            [
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id="fetch-1",
+                            name="web_fetch",
+                            arguments={"a": 1, "b": 2},
+                        )
+                    ],
+                    finish_reason="tool_calls",
+                ),
+                ModelResponse(content="1969-10-15", finish_reason="stop"),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            agent = Agent(
+                adapter=adapter,
+                registry=registry,
+                sessions=SessionManager(),
+                trace_factory=lambda session_id: TraceRecorder(temp_dir, session_id),
+                config=AgentConfig(max_steps=3, timeout_seconds=5),
+            )
+            result = await agent.run("请读取原文，只返回 YYYY-MM-DD 格式的日期")
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.answer, "1969-10-15")
+        self.assertEqual(adapter.requests[1].tools, [])
 
     async def test_tool_budget_skips_extra_search_and_forces_answer(self) -> None:
         """超过搜索预算的调用应被跳过，并立即进入强制作答。"""
