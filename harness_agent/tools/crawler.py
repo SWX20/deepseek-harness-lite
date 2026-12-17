@@ -329,6 +329,7 @@ class CrawlService:
         if self._session and not self._external_session and not self._session.closed:
             # 等待连接池优雅关闭。
             await self._session.close()
+            await asyncio.sleep(0)
 
     def _headers(self, user_agent: str) -> dict[str, str]:
         """构造带有常见浏览器请求头的 headers。"""

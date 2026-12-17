@@ -251,6 +251,7 @@ class ImageInspectService:
     async def close(self) -> None:
         if self._session is not None and not self._session.closed:
             await self._session.close()
+            await asyncio.sleep(0)
 
     async def __aenter__(self) -> "ImageInspectService":
         return self

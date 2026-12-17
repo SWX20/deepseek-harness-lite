@@ -65,6 +65,7 @@ class _ClientSession:
 
         if self._session is not None and not self._session.closed:
             await self._session.close()
+            await asyncio.sleep(0)
 
     async def __aenter__(self) -> "_ClientSession":
         """作为异步上下文使用时创建会话。"""

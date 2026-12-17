@@ -767,4 +767,5 @@ class OpenAICompatibleAdapter(ModelAdapter):
         if self._session and not self._external_session and not self._session.closed:
             # 优雅关闭连接池。
             await self._session.close()
+            await asyncio.sleep(0)
 

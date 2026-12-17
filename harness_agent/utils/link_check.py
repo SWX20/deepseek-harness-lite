@@ -191,3 +191,4 @@ class LinkChecker:
 
         if self._session and not self._external_session and not self._session.closed:
             await self._session.close()
+            await asyncio.sleep(0)
