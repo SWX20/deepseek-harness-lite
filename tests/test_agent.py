@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from loguru import logger
 # Pydantic 参数模型。
 from pydantic import BaseModel
 
@@ -19,10 +20,16 @@ from harness_agent.core.agent import DEFAULT_SYSTEM_PROMPT, Agent, AgentConfig
 from harness_agent.core.adapter import ModelAdapter, ModelAdapterConfig
 from harness_agent.core.registry import ToolContext, ToolRegistry
 # 响应模型。
-from harness_agent.core.schemas import ModelResponse, StreamEvent, ToolCall, ToolResult
+from harness_agent.core.schemas import (
+    ChatMessage,
+    ModelResponse,
+    StreamEvent,
+    ToolCall,
+    ToolResult,
+)
 # 会话管理和 tracing。
-from harness_agent.core.session import SessionManager
-from harness_agent.core.tracing import TraceRecorder
+from harness_agent.core.session import AgentSession, SessionManager
+from harness_agent.core.tracing import TraceRecorder, configure_logging, redact_data_urls
 # 脚本模型。
 from tests.helpers import ScriptedModelAdapter
 
@@ -1217,6 +1224,73 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(deferred), 1)
         self.assertIn("单轮最多执行 1 次 websearch", deferred[0].content)
 
+    def test_context_size_counts_image_data_url_as_fixed_cost(self) -> None:
+        """图片 data URL 不应按几十万字符 Base64 计入上下文预算。"""
+
+        data_url = "data:image/png;base64," + ("A" * 500_000)
+        size = Agent._context_size(
+            [ChatMessage(role="user", content=f"请识别图片：{data_url}")]
+        )
+
+        self.assertGreaterEqual(size, 256)
+        self.assertLess(size, 1000)
+
+    async def test_image_data_url_does_not_trim_tool_results(self) -> None:
+        """大图片 data URL 不应把实际工具结果挤到裁剪阈值。"""
+
+        data_url = "data:image/png;base64," + ("A" * 500_000)
+        first_result = "较早工具完整结果" + ("甲" * 1600)
+        second_result = "最新工具完整结果" + ("乙" * 700)
+        session = AgentSession(task="图片题目")
+        session.messages = [
+            ChatMessage(role="user", content=f"识别并回答：{data_url}"),
+            ChatMessage(
+                role="assistant",
+                content=None,
+                tool_calls=[
+                    ToolCall(id="c1", name="read_doc", arguments={"a": 1, "b": 0})
+                ],
+            ),
+            ChatMessage(role="tool", tool_call_id="c1", content=first_result),
+            ChatMessage(
+                role="assistant",
+                content=None,
+                tool_calls=[
+                    ToolCall(id="c2", name="read_doc", arguments={"a": 2, "b": 0})
+                ],
+            ),
+            ChatMessage(role="tool", tool_call_id="c2", content=second_result),
+        ]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            agent = Agent(
+                adapter=ScriptedModelAdapter([]),
+                registry=ToolRegistry(),
+                sessions=SessionManager(),
+                trace_factory=lambda sid: TraceRecorder(temp_dir, sid),
+                config=AgentConfig(max_context_chars=4000),
+            )
+            removed = agent._trim_context(session)
+
+        self.assertEqual(removed, 0)
+        self.assertEqual(session.messages[2].content, first_result)
+        self.assertEqual(session.messages[4].content, second_result)
+
+    async def test_trace_recorder_redacts_image_data_url(self) -> None:
+        """tracing JSONL 中只能保留图片占位符，不得出现原始 Base64。"""
+
+        data_url = "data:image/jpeg;base64," + ("B" * 500_000)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            tracer = TraceRecorder(temp_dir, "trace-data-url")
+            await tracer.emit("agent.turn.started", task=data_url)
+            trace_text = (Path(temp_dir) / "runs" / "trace-data-url.jsonl").read_text(
+                encoding="utf-8"
+            )
+
+        self.assertNotIn(data_url, trace_text)
+        self.assertNotIn("B" * 500_000, trace_text)
+        self.assertIn("[image:data_url len=", trace_text)
+        self.assertEqual(redact_data_urls(data_url).count("data:image/"), 0)
+
     def _assert_tool_calls_paired(self, messages) -> None:
         """断言每条 assistant 工具调用后面都有对应 tool 消息。"""
 
@@ -1229,6 +1303,34 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
                 replied.add(messages[cursor].tool_call_id or "")
                 cursor += 1
             self.assertEqual(replied, {call.id for call in message.tool_calls})
+
+
+class DataUrlLogRedactionTests(unittest.TestCase):
+    """验证应用日志不会写入图片 Base64 原文。"""
+
+    def tearDown(self) -> None:
+        """恢复默认 loguru 状态，避免对后续测试泄漏 handler。"""
+
+        logger.remove()
+
+    def test_app_log_only_writes_data_url_placeholder(self) -> None:
+        """500 KB 图片 data URL 应被折叠后才写入 app.log。"""
+
+        data_url = "data:image/png;base64," + ("C" * 500_000)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            configure_logging(temp_dir, console_level="ERROR")
+            logger.info(
+                "Agent 对话轮次开始 session_id={} task={}",
+                "log-redaction-test",
+                data_url,
+            )
+            logger.complete()
+            log_text = (Path(temp_dir) / "app.log").read_text(encoding="utf-8")
+            logger.remove()
+
+        self.assertNotIn(data_url, log_text)
+        self.assertNotIn("C" * 500_000, log_text)
+        self.assertIn("[image:data_url len=", log_text)
 
 
 if __name__ == "__main__":

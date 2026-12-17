@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import base64
+import io
 import json
 import mimetypes
 import os
@@ -21,12 +22,21 @@ from harness_agent.utils.http import create_ssl_context
 from harness_agent.bootstrap import Runtime, build_runtime_async
 from harness_agent.config import load_settings
 
+try:
+    from PIL import Image, ImageOps
+except ImportError:
+    Image = None
+    ImageOps = None
+
 _ATTACHMENT_LINK = re.compile(r"!?\[(附件\s*\d+)\]\(([^)]+)\)")
 _MAX_TRACE_BYTES = 4 * 1024 * 1024
 _MAX_ANSWER_BYTES = 1024 * 1024
 _MAX_SINGLE_TOOL_RESULT_CHARS = 18_000
 _TRACE_TRUNCATED_SUFFIX = "\n...[轨迹记录已截断]"
 _MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
+_ATTACHMENT_IMAGE_MAX_BYTES = 300 * 1024
+_ATTACHMENT_IMAGE_MAX_DIMENSION = 1536
+_ATTACHMENT_IMAGE_QUALITY = 85
 
 
 class RunnerTraceRecorder:
@@ -271,6 +281,52 @@ def _redact(text: str, credential: str) -> str:
     return text.replace(credential, "***REDACTED***") if credential else text
 
 
+def _optimize_attachment_image(
+    content: bytes,
+    content_type: str,
+) -> tuple[bytes, str]:
+    """压缩超大附件图片；Pillow 不可用时保留原始字节。"""
+
+    if Image is None or ImageOps is None:
+        return content, content_type
+
+    try:
+        with Image.open(io.BytesIO(content)) as image:
+            width, height = image.size
+            if (
+                len(content) <= _ATTACHMENT_IMAGE_MAX_BYTES
+                and max(width, height) <= _ATTACHMENT_IMAGE_MAX_DIMENSION
+            ):
+                return content, content_type
+
+            image = ImageOps.exif_transpose(image)
+            image.thumbnail(
+                (_ATTACHMENT_IMAGE_MAX_DIMENSION, _ATTACHMENT_IMAGE_MAX_DIMENSION),
+                Image.Resampling.LANCZOS,
+            )
+            preserve_alpha = image.mode in {"RGBA", "LA", "PA"} or (
+                image.mode == "P" and "transparency" in image.info
+            )
+            output = io.BytesIO()
+            if preserve_alpha:
+                image.save(output, format="PNG", optimize=True)
+                optimized_content_type = "image/png"
+            else:
+                image.convert("RGB").save(
+                    output,
+                    format="JPEG",
+                    quality=_ATTACHMENT_IMAGE_QUALITY,
+                    optimize=True,
+                )
+                optimized_content_type = "image/jpeg"
+            optimized = output.getvalue()
+            if not optimized:
+                return content, content_type
+            return optimized, optimized_content_type
+    except Exception:
+        return content, content_type
+
+
 async def _inline_attachments(
     prompt: str,
     attachment_urls: dict[str, str],
@@ -304,6 +360,10 @@ async def _inline_attachments(
                         )
                     if not content_type.startswith("image/"):
                         raise ValueError("附件不是图片")
+                    content, content_type = _optimize_attachment_image(
+                        content,
+                        content_type,
+                    )
                     encoded = base64.b64encode(content).decode("ascii")
                     data_url = f"data:{content_type};base64,{encoded}"
             except Exception as exc:

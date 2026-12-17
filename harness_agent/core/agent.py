@@ -47,7 +47,12 @@ from harness_agent.core.schemas import (
 # 会话管理。
 from harness_agent.core.session import AgentSession, SessionManager, now_utc
 # tracing 记录器与事件监听器。
-from harness_agent.core.tracing import TraceEventSink, TraceRecorder
+from harness_agent.core.tracing import (
+    TraceEventSink,
+    TraceRecorder,
+    image_data_url_context_cost,
+    redact_data_urls,
+)
 # 默认系统提示词：强调精确事实核验、两步实体剥离、双边消歧、时间线把关与长文档焦点定位。
 DEFAULT_SYSTEM_PROMPT = """你是严谨的网页调研 Agent，必须基于工具结果与核实事实作答：
 1. 未指定 URL 时先调 websearch；每轮最多 1 次 websearch（多角度放入最多 2 个 additional_queries，默认 max_results=6），留预算做二阶段深查。
@@ -173,13 +178,17 @@ class Agent:
         await tracer.emit(
             "agent.turn.started",
             session_id=session.session_id,
-            task=normalized_message,
+            task=redact_data_urls(normalized_message),
             model=self.adapter.model_name,
             tools=[spec.name for spec in self.registry.list_specs()],
             max_steps=self.config.max_steps,
             timeout_seconds=self.config.timeout_seconds,
         )
-        logger.info("Agent 对话轮次开始 session_id={} task={}", session.session_id, normalized_message)
+        logger.info(
+            "Agent 对话轮次开始 session_id={} task={}",
+            session.session_id,
+            redact_data_urls(normalized_message),
+        )
         try:
             answer = await asyncio.wait_for(
                 self._run_loop(
@@ -1437,12 +1446,23 @@ class Agent:
 
         total = 0
         for message in messages:
-            total += len(message.content or "")
-            total += len(message.name or "")
+            total += Agent._text_context_size(message.content or "")
+            total += Agent._text_context_size(message.name or "")
             total += 32
             for call in message.tool_calls:
-                total += len(call.raw_arguments) + len(call.name) + 32
+                total += Agent._text_context_size(call.raw_arguments)
+                total += Agent._text_context_size(call.name)
+                total += 32
         return total
+
+    @staticmethod
+    def _text_context_size(text: str) -> int:
+        """按固定开销计入图片 data URL，其余文本按字符数估算。"""
+
+        if not text:
+            return 0
+        redacted = redact_data_urls(text)
+        return len(redacted) + image_data_url_context_cost(text)
 
     async def _execute_tool_call(
         self,

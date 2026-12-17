@@ -23,6 +23,36 @@ from loguru import logger
 
 TraceEventSink = Callable[[dict[str, Any]], Awaitable[None] | None]
 
+# 图片 data URL 载荷不应按原文进入日志或上下文预算。
+_DATA_URL_PATTERN = re.compile(r"data:image/[^;]+;base64,[A-Za-z0-9+/=]+")
+# 上下文估算中，每个图片 data URL 只保留固定开销，忽略实际 Base64 长度。
+_DATA_URL_CONTEXT_COST = 256
+
+
+def redact_data_urls(text: str) -> str:
+    """把图片 data URL 的 Base64 载荷折叠为可读占位符。"""
+
+    if not text:
+        return text
+    return _DATA_URL_PATTERN.sub(
+        lambda match: f"[image:data_url len={len(match.group(0))}]",
+        text,
+    )
+
+
+def count_image_data_urls(text: str) -> int:
+    """返回文本中完整图片 data URL 的数量。"""
+
+    if not text:
+        return 0
+    return len(_DATA_URL_PATTERN.findall(text))
+
+
+def image_data_url_context_cost(text: str) -> int:
+    """返回图片 data URL 在上下文估算中的固定开销总和。"""
+
+    return count_image_data_urls(text) * _DATA_URL_CONTEXT_COST
+
 
 def utc_now_iso() -> str:
     """返回带时区的 ISO 8601 时间戳。"""
@@ -52,9 +82,11 @@ def configure_logging(
     def redact_record(record: dict[str, Any]) -> bool:
         """遮蔽显式提供的凭据，并避免异常 traceback 暴露它们。"""
 
+        message = redact_data_urls(str(record["message"]))
         for value in redact_values:
             if value:
-                record["message"] = record["message"].replace(value, "***REDACTED***")
+                message = message.replace(value, "***REDACTED***")
+        record["message"] = message
         if redact_values and record["exception"] is not None:
             record["exception"] = None
         return True
@@ -64,7 +96,7 @@ def configure_logging(
         # sys.stderr 是标准错误流，不会污染 CLI 的标准输出结果。
         sink=lambda message: print(message, end=""),
         level=console_level,
-        filter=redact_record if redact_values else None,
+        filter=redact_record,
         colorize=True,
         format="<green>{time:HH:mm:ss}</green> | <level>{level: <8}</level> | {message}",
     )
@@ -73,7 +105,7 @@ def configure_logging(
         # 文件 sink 使用 str，loguru 会自动创建目录。
         str(directory / "app.log"),
         level="DEBUG",
-        filter=redact_record if redact_values else None,
+        filter=redact_record,
         rotation="00:00",
         retention="14 days",
         encoding="utf-8",
@@ -109,6 +141,9 @@ def _redact(value: Any, *, key: str = "") -> Any:
     if hasattr(value, "model_dump"):
         # mode=python 保留嵌套模型对象，随后递归遮蔽。
         return _redact(value.model_dump(mode="python"), key=key)
+    # 普通字符串统一折叠图片 data URL，避免 Base64 进入 JSONL tracing。
+    if isinstance(value, str):
+        return redact_data_urls(value)
     # 其他基础类型可以直接返回。
     return value
 
@@ -188,6 +223,7 @@ class TraceRecorder:
                 serialized = json.dumps(record, ensure_ascii=False, default=str)
                 for value in self._redact_values:
                     serialized = serialized.replace(value, "***REDACTED***")
+                serialized = redact_data_urls(serialized)
                 file.write(serialized + "\n")
         # 文件落盘后再通知订阅者，监听器故障不能中断 Agent 主流程。
         event_sink = self._event_sink

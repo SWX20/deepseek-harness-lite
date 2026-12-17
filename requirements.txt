@@ -3,6 +3,7 @@ aiohttp>=3.9,<4
 pydantic>=2.7,<3
 python-dotenv>=1.0,<2
 loguru>=0.7,<1
+pillow>=10,<14
 
 # MySQL 持久化依赖：通过官方 connector 访问 MySQL，避免额外 ORM 抽象。
 mysql-connector-python>=8.3,<10

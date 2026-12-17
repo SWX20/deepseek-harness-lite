@@ -1,5 +1,6 @@
 """非交互式 Runner 入口测试。"""
 
+import base64
 import contextlib
 import io
 import json
@@ -13,7 +14,13 @@ from aiohttp import web
 from loguru import logger
 
 from harness_agent.config import Settings
-from harness_agent.entry.runner import RunnerTraceRecorder, _run, build_parser
+from harness_agent.entry.runner import (
+    RunnerTraceRecorder,
+    _inline_attachments,
+    _optimize_attachment_image,
+    _run,
+    build_parser,
+)
 
 
 class RunnerTests(unittest.IsolatedAsyncioTestCase):
@@ -233,6 +240,95 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         finally:
             os.chdir(original_cwd)
             await server.cleanup()
+
+    def test_optimize_attachment_image_resizes_large_rgb_image(self) -> None:
+        """超过 1536px 的 RGB 图片应缩放并转成有损 JPEG 以降低体积。"""
+
+        from PIL import Image
+
+        image = Image.new("RGB", (2400, 1200), (210, 40, 60))
+        source = io.BytesIO()
+        image.save(source, format="PNG")
+        optimized, content_type = _optimize_attachment_image(
+            source.getvalue(),
+            "image/png",
+        )
+        resized = Image.open(io.BytesIO(optimized))
+
+        self.assertEqual(content_type, "image/jpeg")
+        self.assertLessEqual(max(resized.size), 1536)
+        self.assertLess(len(optimized), len(source.getvalue()))
+
+    def test_optimize_attachment_image_preserves_alpha_as_png(self) -> None:
+        """带透明通道的图片缩放后仍需保留 PNG 透明度。"""
+
+        from PIL import Image
+
+        image = Image.new("RGBA", (1600, 800), (20, 80, 160, 128))
+        source = io.BytesIO()
+        image.save(source, format="PNG")
+        optimized, content_type = _optimize_attachment_image(
+            source.getvalue(),
+            "image/png",
+        )
+        resized = Image.open(io.BytesIO(optimized))
+
+        self.assertEqual(content_type, "image/png")
+        self.assertIn(resized.mode, {"RGBA", "P"})
+        self.assertLessEqual(max(resized.size), 1536)
+
+    def test_optimize_attachment_image_returns_original_without_pillow(self) -> None:
+        """Pillow 不可用时应原样返回，保证 Runner 基本功能仍可运行。"""
+
+        content = b"raw-image-bytes" * 40_000
+        content_type = "image/png"
+        with patch("harness_agent.entry.runner.Image", None):
+            optimized, optimized_type = _optimize_attachment_image(
+                content,
+                content_type,
+            )
+
+        self.assertIs(optimized, content)
+        self.assertEqual(optimized_type, content_type)
+
+    async def test_inline_attachments_compresses_large_images(self) -> None:
+        """附件内联流程应把超尺寸图片交给优化器再生成 data URL。"""
+
+        from PIL import Image
+
+        image = Image.new("RGB", (2000, 1000), (90, 70, 20))
+        image_bytes = io.BytesIO()
+        image.save(image_bytes, format="PNG")
+        app = web.Application()
+
+        async def serve_image(request: web.Request) -> web.Response:
+            return web.Response(
+                body=image_bytes.getvalue(),
+                content_type="image/png",
+            )
+
+        app.router.add_get("/large.png", serve_image)
+        server = web.AppRunner(app)
+        await server.setup()
+        site = web.TCPSite(server, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        url = f"http://127.0.0.1:{port}/large.png"
+        try:
+            prompt, data_urls = await _inline_attachments(
+                f"![附件 1]({url})",
+                {url: "附件 1"},
+            )
+        finally:
+            await server.cleanup()
+
+        self.assertEqual(len(data_urls), 1)
+        data_url = next(iter(data_urls))
+        self.assertTrue(data_url.startswith("data:image/jpeg;base64,"))
+        encoded = data_url.split(",", 1)[1]
+        resized = Image.open(io.BytesIO(base64.b64decode(encoded)))
+        self.assertLessEqual(max(resized.size), 1536)
+        self.assertIn(data_url, prompt)
 
     def test_parser_requires_one_prompt_argument(self) -> None:
         """验证命令行参数解析器只接受单个完整提示词参数。"""
