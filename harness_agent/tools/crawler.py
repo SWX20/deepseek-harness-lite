@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 # Any 和 Awaitable 用于类型标注。
 from typing import Any
 # urljoin 已完成重定向后的最终 URL 拼接。
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 
 # aiohttp 是唯一网页 HTTP 客户端，避免 requests 阻塞事件循环。
 import aiohttp
@@ -36,7 +36,6 @@ from pydantic import BaseModel, Field
 # 项目异常按网络、状态码和反爬场景分类。
 from harness_agent.core.exceptions import (
     CrawlAntiBotError,
-    CrawlBlockedURLError,
     CrawlError,
     CrawlForbiddenError,
     CrawlHTTPError,

@@ -60,7 +60,14 @@ mysql = ["mysql-connector-python>=8.3,<10"]
 # FastAPI 接口、ASGI 服务运行器和测试客户端依赖。
 api = ["fastapi>=0.110,<1", "uvicorn[standard]>=0.29,<1", "httpx2>=2,<3"]
 # 开发测试只使用标准库 unittest，因此这里不强制安装 pytest。
-dev = ["pytest>=8,<9"]
+dev = ["pytest>=8,<9", "ruff>=0.8,<1"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+ignore = ["E402"]
 
 # setuptools 包发现配置：自动包含 harness_agent 目录。
 [tool.setuptools.packages.find]

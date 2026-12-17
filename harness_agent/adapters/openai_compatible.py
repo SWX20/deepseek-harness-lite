@@ -11,7 +11,6 @@ import codecs
 # json 用于请求与 SSE 数据解析。
 import json
 # random 用于退避抖动，实际算法复用 RetryPolicy。
-import random
 import re
 # time 用于记录模型调用耗时。
 import time
@@ -34,7 +33,6 @@ from harness_agent.core.exceptions import (
 )
 # 请求和响应模型。
 from harness_agent.core.schemas import (
-    ChatMessage,
     ModelRequest,
     ModelResponse,
     StreamEvent,

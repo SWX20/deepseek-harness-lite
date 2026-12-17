@@ -4,6 +4,8 @@
 无状态上下文与答案核验策略入口位于 context_compactor.py 和 answer_verifier.py。
 """
 
-from ._agent_legacy import DEFAULT_SYSTEM_PROMPT, Agent, AgentConfig, datetime
+from datetime import datetime
+
+from ._agent_legacy import DEFAULT_SYSTEM_PROMPT, Agent, AgentConfig
 
 __all__ = ["DEFAULT_SYSTEM_PROMPT", "Agent", "AgentConfig", "datetime"]

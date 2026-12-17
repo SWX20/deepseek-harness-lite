@@ -181,6 +181,10 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
                 )
                 trace_path = Path(result["trace"])
                 self.assertTrue(trace_path.is_absolute())
+                self.assertEqual(
+                    trace_path.parent,
+                    Path(temp_dir) / "logs" / "traces",
+                )
                 trace_lines = trace_path.read_text(encoding="utf-8").splitlines()
                 trace = [json.loads(line) for line in trace_lines]
                 self.assertGreaterEqual(len(trace), 4)

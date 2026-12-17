@@ -1,7 +1,5 @@
 """测试共享的本地 HTTP 服务和脚本化模型。"""
 
-# asyncio 提供事件等待。
-import asyncio
 # json 处理模拟模型请求和 SSE 响应。
 import json
 # AsyncIterator 标注脚本模型流接口。
@@ -13,7 +11,7 @@ from aiohttp import web
 # 模型抽象与配置。
 from harness_agent.core.adapter import ModelAdapter, ModelAdapterConfig
 # 响应与流事件。
-from harness_agent.core.schemas import ModelRequest, ModelResponse, StreamEvent, TokenUsage
+from harness_agent.core.schemas import ModelRequest, ModelResponse, StreamEvent
 
 
 ARTICLE_HTML = """

@@ -1,6 +1,5 @@
 """多查询搜索深度选择的单元测试。"""
 
-from types import SimpleNamespace
 import unittest
 
 from harness_agent.core.exceptions import CrawlForbiddenError

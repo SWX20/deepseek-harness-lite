@@ -4,7 +4,6 @@ import asyncio
 import tempfile
 import time
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 
 from aiohttp import web

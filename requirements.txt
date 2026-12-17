@@ -16,4 +16,5 @@ httpx2>=2,<3
 
 # 测试与开发工具：核心测试也支持 python -m unittest，不强依赖 pytest。
 pytest>=8,<9
+ruff>=0.8,<1
 

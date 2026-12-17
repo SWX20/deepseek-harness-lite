@@ -1,6 +1,5 @@
 """轻量网页图片视觉检查工具。"""
 
-import asyncio
 import base64
 import io
 from urllib.parse import urlsplit

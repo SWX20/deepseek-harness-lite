@@ -270,6 +270,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--baseurl", required=True, help="模型 API 基础地址，例如 https://host/v1")
     parser.add_argument("--key", required=True, help="模型 API 凭据")
+    parser.add_argument(
+        "--trace-dir",
+        default=None,
+        help=(
+            "Runner JSONL 轨迹目录；默认 logs/traces。"
+            "评估平台要求轨迹放在当前目录时可传 .，或设置 HARNESS_RUNNER_TRACE_DIR=."
+        ),
+    )
     parser.add_argument("command", choices=["prompt"], help="执行单条提示词任务")
     parser.add_argument("prompt", help="作为单个参数传入的完整提示词文本")
     return parser
@@ -438,7 +446,15 @@ async def _run(args: argparse.Namespace) -> int:
         }
     )
     runtime: Runtime | None = None
-    trace_path = Path.cwd() / f"trace-{uuid.uuid4().hex}.jsonl"
+    trace_dir_value = (
+        args.trace_dir
+        or os.environ.get("HARNESS_RUNNER_TRACE_DIR")
+        or "logs/traces"
+    )
+    trace_dir = Path(trace_dir_value).expanduser()
+    if not trace_dir.is_absolute():
+        trace_dir = Path.cwd() / trace_dir
+    trace_path = trace_dir / f"trace-{uuid.uuid4().hex}.jsonl"
     runner_home = Path(
         os.environ.get("HARNESS_BENCH_HOME")
         or Path.home() / ".harness-bench" / "runner"

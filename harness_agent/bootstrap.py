@@ -6,8 +6,6 @@ Runtime。CLI 与 FastAPI 共用这套装配逻辑，避免两边行为不一致
 
 # dataclass 保存运行时组件。
 from dataclasses import dataclass
-# Path 用于类型提示。
-from pathlib import Path
 # Any 用于灵活返回。
 from typing import Any
 

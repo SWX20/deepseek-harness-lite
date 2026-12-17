@@ -10,7 +10,6 @@ import asyncio
 import re
 # time 用于统计实际耗时。
 import time
-from datetime import datetime
 from urllib.parse import urlsplit
 # Callable 描述 tracing 工厂。
 from typing import Any, Callable
