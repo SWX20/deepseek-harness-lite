@@ -62,6 +62,14 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("学历先给高中/大专/学士/硕士/博士层级", DEFAULT_SYSTEM_PROMPT)
         self.assertIn("严格遵循题目要求的输出格式和长度", DEFAULT_SYSTEM_PROMPT)
 
+    def test_system_prompt_guides_inspect_image_for_page_images(self) -> None:
+        """默认提示词应引导模型在网页关键图片列表存在时调用 inspect_image。"""
+
+        self.assertIn("inspect_image", DEFAULT_SYSTEM_PROMPT)
+        self.assertIn("页面关键图片：", DEFAULT_SYSTEM_PROMPT)
+        self.assertIn("不要用 web_fetch 直接抓取图片文件", DEFAULT_SYSTEM_PROMPT)
+        self.assertIn("折线图", DEFAULT_SYSTEM_PROMPT)
+
     def test_default_searches_per_turn_matches_prompt(self) -> None:
         """默认单轮搜索上限应与系统提示词一致。"""
 
