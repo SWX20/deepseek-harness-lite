@@ -23,6 +23,7 @@ from harness_agent.utils.retry import RetryPolicy
 DUCKDUCKGO_HTML_URL = "https://html.duckduckgo.com/html/"
 BING_SEARCH_URL = "https://cn.bing.com/search"
 FIRECRAWL_SEARCH_URL = "https://api.firecrawl.dev/v2/search"
+FIRECRAWL_SCRAPE_URL = "https://api.firecrawl.dev/v2/scrape"
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 TAVILY_EXTRACT_URL = "https://api.tavily.com/extract"
 MAX_SEARCH_RESPONSE_BYTES = 1_000_000
@@ -741,6 +742,143 @@ class FirecrawlSearch:
             if len(results) >= limit:
                 break
         return results
+
+
+class FirecrawlExtractor:
+    """基于 Firecrawl Scrape API 的网页正文回退提取器。"""
+
+    name = "firecrawl"
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        endpoint: str = FIRECRAWL_SCRAPE_URL,
+        timeout_seconds: float = 20.0,
+        max_response_bytes: int = MAX_EXTRACT_RESPONSE_BYTES,
+        max_retries: int = 1,
+        retry_base_delay_seconds: float = 0.5,
+        cache_ttl_seconds: float = 300.0,
+        cache_size: int = 64,
+    ) -> None:
+        if not api_key.strip():
+            raise ValueError("Firecrawl API Key 不能为空")
+        if cache_ttl_seconds < 0 or cache_size < 0:
+            raise ValueError("提取缓存参数不能为负数")
+        self.api_key = api_key.strip()
+        self.endpoint = endpoint
+        self.timeout_seconds = timeout_seconds
+        self.max_response_bytes = max_response_bytes
+        self.cache_ttl_seconds = cache_ttl_seconds
+        self.cache_size = cache_size
+        self._cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+        self._retry_policy = RetryPolicy(
+            max_retries=max_retries,
+            base_delay_seconds=retry_base_delay_seconds,
+            max_delay_seconds=8.0,
+            jitter_ratio=0.2,
+        )
+
+    def _cache_get(self, url: str) -> dict[str, Any] | None:
+        if self.cache_ttl_seconds <= 0 or self.cache_size <= 0:
+            return None
+        item = self._cache.get(url)
+        if item is None:
+            return None
+        stored_at, payload = item
+        if time.monotonic() - stored_at > self.cache_ttl_seconds:
+            del self._cache[url]
+            return None
+        self._cache.move_to_end(url)
+        return dict(payload)
+
+    def _cache_put(self, url: str, payload: dict[str, Any]) -> None:
+        if self.cache_ttl_seconds <= 0 or self.cache_size <= 0:
+            return
+        self._cache[url] = (time.monotonic(), dict(payload))
+        self._cache.move_to_end(url)
+        while len(self._cache) > self.cache_size:
+            self._cache.popitem(last=False)
+
+    async def extract(
+        self,
+        url: str,
+        *,
+        max_chars: int = 12000,
+        focus: str | None = None,
+    ) -> dict[str, Any] | None:
+        """提取页面正文；失败或无有效正文时返回 None。"""
+
+        cached = self._cache_get(url)
+        if cached is not None:
+            markdown, truncated = extract_focused_markdown(
+                str(cached.get("markdown") or ""),
+                focus,
+                max_chars,
+            )
+            return {
+                "url": str(cached.get("url") or url),
+                "title": str(cached.get("title") or ""),
+                "markdown": markdown,
+                "truncated": truncated,
+                "cached": True,
+                "fallback": "firecrawl_scrape",
+            }
+
+        timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
+        request_payload = {
+            "url": url,
+            "formats": ["markdown"],
+            "onlyMainContent": True,
+        }
+        try:
+            async with aiohttp.ClientSession(
+                connector=create_tcp_connector(),
+                timeout=timeout,
+                trust_env=True,
+            ) as session:
+                body, _ = await _post_with_retries(
+                    session=session,
+                    endpoint=self.endpoint,
+                    backend_name="FirecrawlScrape",
+                    headers={
+                        "Accept": "application/json",
+                        "Authorization": f"Bearer {self.api_key}",
+                    },
+                    json_payload=request_payload,
+                    max_response_bytes=self.max_response_bytes,
+                    retry_policy=self._retry_policy,
+                )
+            payload = json.loads(body)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Firecrawl 提取失败 url={} error={}", url, exc)
+            return None
+
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
+            logger.warning("Firecrawl 响应缺少 data url={}", url)
+            return None
+        data = payload["data"]
+        markdown = data.get("markdown")
+        if not isinstance(markdown, str) or not markdown.strip():
+            return None
+        metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+        markdown, truncated = extract_focused_markdown(
+            markdown,
+            focus,
+            max_chars,
+        )
+        result = {
+            "url": str(data.get("url") or url),
+            "title": str(metadata.get("title") or ""),
+            "markdown": markdown,
+            "truncated": truncated,
+            "cached": False,
+            "fallback": "firecrawl_scrape",
+        }
+        self._cache_put(url, result)
+        return result
 
 
 class TavilySearch:

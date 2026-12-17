@@ -18,6 +18,7 @@ from harness_agent.core.tracing import TraceRecorder
 from harness_agent.tools.websearch_tool import WebSearchArgs, _clean_search_snippet, websearch
 from harness_agent.tools.websearch import (
     DuckDuckGoSearch,
+    FirecrawlExtractor,
     FirecrawlSearch,
     MultiBackendSearch,
     TavilyExtractor,
@@ -69,6 +70,7 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         app.router.add_post("/api/search", self.tavily_handler)
         app.router.add_post("/api/extract", self.tavily_extract_handler)
         app.router.add_post("/api/firecrawl", self.firecrawl_handler)
+        app.router.add_post("/api/firecrawl-scrape", self.firecrawl_scrape_handler)
         self.extract_calls = 0
         self.runner = web.AppRunner(app)
         await self.runner.setup()
@@ -131,6 +133,18 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
                             "description": "A Firecrawl result.",
                         }
                     ]
+                },
+            }
+        )
+
+    async def firecrawl_scrape_handler(self, request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "success": True,
+                "data": {
+                    "url": "https://example.com/firecrawl-page",
+                    "markdown": "前文\n\nArundel frame 6559 Layout 8.1.B.a\n\n后文",
+                    "metadata": {"title": "Firecrawl Page"},
                 },
             }
         )
@@ -217,6 +231,23 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results[0].url, "https://example.com/firecrawl")
         self.assertEqual(results[0].title, "Firecrawl Article")
         self.assertEqual(results[0].snippet, "A Firecrawl result.")
+
+    async def test_firecrawl_extractor_returns_focused_markdown(self) -> None:
+        service = FirecrawlExtractor(
+            api_key="test-key",
+            endpoint=self.endpoint.replace("/html/", "/api/firecrawl-scrape"),
+            timeout_seconds=2,
+        )
+
+        result = await service.extract(
+            "https://example.com/firecrawl-page",
+            max_chars=80,
+            focus="Layout",
+        )
+
+        self.assertIsNotNone(result)
+        self.assertIn("Layout 8.1.B.a", result["markdown"])
+        self.assertEqual(result["title"], "Firecrawl Page")
 
     async def test_duckduckgo_retries_503_and_then_succeeds(self) -> None:
         """搜索后端遇到 503 时按 Retry-After 重试。"""

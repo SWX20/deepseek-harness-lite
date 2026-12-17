@@ -125,7 +125,7 @@ async def web_fetch(args: WebFetchArgs, context: ToolContext) -> ToolResult:
             crawl_kwargs["focus"] = focus_text
         if can_fallback:
             if "max_retries_override" in crawl_params:
-                # 已有回退服务时不做多次慢速重试，预留时间切换 Tavily Extract。
+                # 已有回退服务时不做多次慢速重试，预留时间切换外部提取。
                 crawl_kwargs["max_retries_override"] = 0
             page = await asyncio.wait_for(
                 crawler.crawl(args.url, **crawl_kwargs),
@@ -147,7 +147,7 @@ async def web_fetch(args: WebFetchArgs, context: ToolContext) -> ToolResult:
             if content_type.startswith("image/"):
                 return _image_attachment_result(args.url)
 
-        # 严禁把私有签名附件 URL 发给外部提取接口；其余公网受限或超时页面尝试 Tavily Extract 回退。
+        # 严禁把私有签名附件 URL 发给外部提取接口；其余公网受限或超时页面尝试外部提取回退。
         if not can_fallback:
             if isinstance(exc, asyncio.TimeoutError):
                 raise CrawlError(
@@ -173,7 +173,8 @@ async def web_fetch(args: WebFetchArgs, context: ToolContext) -> ToolResult:
                 ) from exc
             raise
 
-        logger.info("直连抓取受限，已通过 Tavily Extract 回退获取正文 url={}", args.url)
+        extractor_name = str(getattr(url_extractor, "name", "tavily_extract"))
+        logger.info("直连抓取受限，已通过 {} 回退获取正文 url={}", extractor_name, args.url)
         final_url = str(extracted.get("url") or args.url)
         title = str(extracted.get("title") or "")
         markdown = str(extracted.get("markdown") or "")
@@ -183,7 +184,7 @@ async def web_fetch(args: WebFetchArgs, context: ToolContext) -> ToolResult:
             f"{limit_note}"
             f"页面标题：{title or '无标题'}\n"
             f"来源：{final_url}\n"
-            "提取方式：Tavily Extract 回退\n\n"
+            f"提取方式：{extractor_name} 回退\n\n"
             f"{markdown}"
         )
         return ToolResult(
@@ -196,7 +197,7 @@ async def web_fetch(args: WebFetchArgs, context: ToolContext) -> ToolResult:
                 "markdown": markdown,
                 "truncated": truncated,
                 "cached": cached,
-                "fallback": "tavily_extract",
+                "fallback": extractor_name,
                 "requested_max_chars": args.max_chars,
                 "effective_max_chars": effective_max_chars,
             },
